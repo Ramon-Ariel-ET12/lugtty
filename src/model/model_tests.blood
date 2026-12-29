@@ -383,6 +383,30 @@ priv fn grid_failure(w: lugtty.model.Window, area: lugtty.model.Rect) -> u64 {
             }
         }
     }
+    // A valid one-cell separator partition cannot contain an uncovered 2x2
+    // block (that would be a hole from unpropagated perpendicular resizes).
+    if fail_code == 0u64 && area.width > 1u64 && area.height > 1u64 {
+        for y in area.y..area.y + area.height - 1u64 {
+            for x in area.x..area.x + area.width - 1u64 {
+                let covered = false
+                for pi in 0..w.panes.len() {
+                    if w.panes[pi].floating { continue }
+                    let r = w.pane_rect(w.panes[pi].id) ?? lugtty.model.Rect.empty()
+                    for dy in 0..2u64 {
+                        for dx in 0..2u64 {
+                            let xx = x + dx
+                            let yy = y + dy
+                            if xx >= r.x && xx < r.x + r.width && yy >= r.y && yy < r.y + r.height {
+                                covered = true
+                            }
+                        }
+                    }
+                    if covered { break }
+                }
+                if !covered { fail_code = 7000000u64 + x * 10000u64 + y }
+            }
+        }
+    }
     fail_code
 }
 
@@ -643,6 +667,105 @@ test "2x2 grid cell resize affects only its row or column and reverses exactly" 
     assert_grid_invariants(w, area)
 }
 
+test "2x2 grid sequential horizontal and vertical resize stays hole-free and aligned" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 120, height: 40 }
+    let w = lugtty.model.Window.create(10, "gridseq", move lugtty.model.Pane.new(1, "tl", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "tr", "sh"), .Columns, 5000)?
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(3, "bl", "sh"), .Rows, 5000)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(4, "br", "sh"), .Rows, 5000)?
+    assert_grid_invariants(w, area)
+    let _ = w.focus_pane(4)?
+    // Resize the bottom row horizontally first, then the right column
+    // vertically: propagation must align row heights instead of leaving an
+    // overlap/hole at the jagged corner.
+    assert w.resize_active(.Left, 10u64)
+    assert_grid_invariants(w, area)
+    assert w.resize_active(.Up, 10u64)
+    assert_grid_invariants(w, area)
+    let tl = w.pane_rect(1)?
+    let tr = w.pane_rect(2)?
+    let bl = w.pane_rect(3)?
+    let br = w.pane_rect(4)?
+    assert tl.y == tr.y && tl.height == tr.height
+    assert bl.y == br.y && bl.height == br.height
+    assert tl.x + tl.width + 1u64 == tr.x
+    assert bl.x + bl.width + 1u64 == br.x
+    assert tl.width != bl.width
+    // Continue alternating directions across all panes; every step must keep
+    // the full tiling valid and at least minimum-sized.
+    for round in 0..6u64 {
+        let _ = w.focus_pane(4)?
+        let _ = w.resize_active(.Left, 5u64)
+        assert_grid_invariants(w, area)
+        let _ = w.resize_active(.Up, 5u64)
+        assert_grid_invariants(w, area)
+        let _ = w.focus_pane(1)?
+        let _ = w.resize_active(.Right, 5u64)
+        assert_grid_invariants(w, area)
+        let _ = w.resize_active(.Down, 5u64)
+        assert_grid_invariants(w, area)
+        let _ = round
+    }
+    for pid in 1u64..5u64 {
+        let r = w.pane_rect(pid)?
+        assert r.width >= lugtty.model.TILE_MIN_COLS || r.width == 0u64
+        assert r.height >= lugtty.model.TILE_MIN_ROWS || r.height == 0u64
+    }
+}
+
+test "mouse sequential horizontal then vertical drag preserves the full grid" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 120, height: 40 }
+    let w = lugtty.model.Window.create(10, "gridmouse", move lugtty.model.Pane.new(1, "tl", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "tr", "sh"), .Columns, 5000)?
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(3, "bl", "sh"), .Rows, 5000)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(4, "br", "sh"), .Rows, 5000)?
+    let bl0 = w.pane_rect(3)?
+    let gap_x = bl0.x + bl0.width
+    let mid_y = bl0.y + bl0.height / 2u64
+    let bid = w.gap_split_at(gap_x, mid_y) ?? 0u64
+    assert bid != 0u64
+    let moved = w.resize_split_to_rebased(bid, gap_x - 10u64, mid_y)
+    assert moved.0
+    assert_grid_invariants(w, area)
+    let tr1 = w.pane_rect(2)?
+    let gy = tr1.y + tr1.height
+    let gx = tr1.x + tr1.width / 2u64
+    let bid2 = w.gap_split_at(gx, gy) ?? 0u64
+    assert bid2 != 0u64
+    let moved2 = w.resize_split_to_rebased(bid2, gx, gy - 5u64)
+    assert moved2.0
+    assert_grid_invariants(w, area)
+    let tl = w.pane_rect(1)?
+    let tr = w.pane_rect(2)?
+    let bl = w.pane_rect(3)?
+    let br = w.pane_rect(4)?
+    assert tl.y == tr.y && tl.height == tr.height
+    assert bl.y == br.y && bl.height == br.height
+    assert tl.width != bl.width
+}
+
+test "repeated perpendicular resizes keep a three-by-two grid valid" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 120, height: 40 }
+    let w = lugtty.model.Window.create(10, "gridstress", move lugtty.model.Pane.new(1, "a", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "b", "sh"), .Columns, 3333)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(3, "c", "sh"), .Columns, 5000)?
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(4, "d", "sh"), .Rows, 5000)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(5, "e", "sh"), .Rows, 5000)?
+    let _ = w.split_pane(3, move lugtty.model.Pane.new(6, "f", "sh"), .Rows, 5000)?
+    assert_grid_invariants(w, area)
+    for round in 0..8u64 {
+        let target = 1u64 + (round % 6u64)
+        let _ = w.focus_pane(target)?
+        match round % 4u64 {
+            0u64 => { let _ = w.resize_active(.Left, 5u64) },
+            1u64 => { let _ = w.resize_active(.Up, 5u64) },
+            2u64 => { let _ = w.resize_active(.Right, 5u64) },
+            _ => { let _ = w.resize_active(.Down, 5u64) },
+        }
+        assert_grid_invariants(w, area)
+    }
+}
+
 test "three-by-two grid cell resize never moves unrelated rows or columns" {
     let area = lugtty.model.Rect { x: 0, y: 0, width: 120, height: 40 }
     let w = lugtty.model.Window.create(10, "grid32", move lugtty.model.Pane.new(1, "a", "sh"), area)
@@ -689,7 +812,8 @@ test "tall neighbor T-junction resizes the nailed boundary run coherently" {
     let c1 = w.pane_rect(2)?
     assert a1.width > a0.width && b1.width > b0.width && d1.width > d0.width
     assert a1.width == b1.width && b1.width == d1.width
-    assert c1.width < c0.width && c1.x > c0.x
+    assert c1.width < c0.width
+    assert c1.x > c0.x
     assert c1.height == c0.height && c1.y == c0.y
     assert b1.height == b0.height && b1.y == b0.y
     assert_grid_invariants(w, area)

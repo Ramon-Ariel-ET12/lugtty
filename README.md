@@ -21,7 +21,7 @@ lugtty is a from-scratch terminal multiplexer. A small background server owns yo
 
 - Persistent sessions with multiple tabs and tiled panes.
 - Vertical/horizontal splits, directional focus, zoom, resize mode, and pane swapping.
-- Rectangulation-based tiled geometry: each grid row/column segment resizes independently, with the same one-cell divider model shared by rendering, mouse dragging, hit-testing, and PTY sizing.
+- Rectangulation-based tiled geometry with Zellij-style band propagation: each grid row/column segment resizes independently, and perpendicular resizes rebalance shared bands so the tiling stays hole-free, with the same one-cell divider model shared by rendering, mouse dragging, hit-testing, and PTY sizing.
 - A process that exits with code 0 closes its pane automatically (tab/session follow the manual lifecycle); failing exits remain visible with their exit status. Closing the last session detaches clients cleanly and shuts the server down; `main` is not recreated automatically.
 - Floating panes with z-order, pin, hide, modal, raise, unified toggle, keyboard movement, and mouse drag/resize.
 - Declarative KDL layouts with nested splits, per-pane cwd, shell, commands, and floats.
@@ -147,7 +147,7 @@ The configured Leader key works directly from Resize, Move, Scroll, Search, Noti
 
 Persistent modes:
 
-- **Resize mode:** arrows or `h/j/k/l` expand the active pane on that side by moving only the adjacent boundary segment; unrelated grid rows/columns keep their geometry. At a viewport edge with no neighbor on that side, Increase inverts to shrinking the opposite edge (Zellij behavior); a neighbor blocked by the minimum size is a clean no-op. `=` expands all touching borders and `-` shrinks them. Floating panes grow the named edge, or invert at a viewport edge. `q`/`Esc`/`Enter` exits. Mouse divider dragging uses the same geometry model and gap-cell coordinates.
+- **Resize mode:** arrows or `h/j/k/l` expand the active pane on that side by moving only the adjacent boundary segment; unrelated grid rows/columns keep their geometry. When a perpendicular resize would break the tiling, the other bands rebalance like Zellij's band solver so shared rows/columns realign and no holes or overlaps appear. At a viewport edge with no neighbor on that side, Increase inverts to shrinking the opposite edge (Zellij behavior); a neighbor blocked by the minimum size is a clean no-op. `=` expands all touching borders and `-` shrinks them. Floating panes grow the named edge, or invert at a viewport edge. `q`/`Esc`/`Enter` exits. Mouse divider dragging uses the same geometry model and gap-cell coordinates.
 - **Move mode:** arrows or `h/j/k/l` move a floating pane or swap tiled panes with their neighbour in that direction; `n`/`Tab` and `p` rotate the active tiled pane to the next/previous layout slot. `q`/`Esc`/`Enter` exits.
 - **Scroll mode:** arrows/`j/k` scroll history, `d`/`u` half page, `PgUp`/`PgDn` or `Ctrl-B`/`Ctrl-F` page, `g`/`G`/`Home`/`End` top/bottom, `v` start keyboard selection, arrows extend, `y`/`Enter` copy, `/` search, `q`/`Esc` exits.
 - **Search mode:** type for incremental search; `Enter`/`Ctrl-N`/Down next match; `Ctrl-P`/Up/`Shift+Tab` previous; `Backspace` edit; `Ctrl-U` clear; `Esc` (or `q` with an empty query) exits.
@@ -156,7 +156,7 @@ Mouse:
 
 - Click a tab in the status strip to switch to it; click the mode or session segment to open the Session Manager.
 - Click a pane to focus it; drag to select text (copy on release via OSC 52).
-- Drag tiled dividers to resize only that boundary segment using the same geometry model and gap-cell coordinates as Resize mode (a 2x2 grid row or column resizes independently); drag a floating pane's title bar to move it; drag its edges or corners to resize.
+- Drag tiled dividers to resize only that boundary segment using the same geometry model and gap-cell coordinates as Resize mode (a 2x2 grid row or column resizes independently, with perpendicular band propagation keeping the partition valid); drag a floating pane's title bar to move it; drag its edges or corners to resize.
 - Scroll wheel scrolls history, or is forwarded to applications that enable mouse reporting.
 
 ## Command palette

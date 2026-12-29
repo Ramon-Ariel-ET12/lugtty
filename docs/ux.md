@@ -58,7 +58,7 @@ Tiled panes are borderless full-rectangle terminals separated by the one-cell sh
 
 ### Resize mode
 
-Persistent until `q`/`Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` expand the active pane on that side by moving only the adjacent boundary segment (e.g. in a 3-column layout `Left` on the middle pane grows it toward the left; in a 2x2 grid a bottom-row resize leaves the top row untouched). At a viewport edge with no neighbor on that side, Increase inverts to shrinking the opposite edge (Zellij behavior); a neighbor blocked by minimum size is a clean no-op. `=` grows all touching borders and `-` shrinks them. Floating panes grow the named edge, or invert at a viewport edge. One-cell divider geometry and gap-cell pointer coordinates are shared with mouse divider dragging (dragging repeatedly tracks the same segment). The status bar shows `RESIZE`.
+Persistent until `q`/`Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` expand the active pane on that side by moving only the adjacent boundary segment (e.g. in a 3-column layout `Left` on the middle pane grows it toward the left; in a 2x2 grid a bottom-row resize leaves the top row untouched). Perpendicular resizes rebalance shared bands like Zellij's band solver so realigning rows/columns keep the partition complete with no holes or overlaps. At a viewport edge with no neighbor on that side, Increase inverts to shrinking the opposite edge (Zellij behavior); a neighbor blocked by minimum size is a clean no-op. `=` grows all touching borders and `-` shrinks them. Floating panes grow the named edge, or invert at a viewport edge. One-cell divider geometry and gap-cell pointer coordinates are shared with mouse divider dragging (dragging repeatedly tracks the same segment). The status bar shows `RESIZE`.
 
 ### Move mode
 
@@ -168,7 +168,7 @@ Warnings, errors, and program completions are delivered as internal rounded-card
 - Click the status mode/session segments to open the Session Manager and tab labels to switch tabs.
 - Click a pane to focus it.
 - Drag inside a pane to select; release copies via OSC 52 (`clipboard "osc52"`).
-- Drag tiled dividers to resize only the boundary segment under the pointer using the same rectangulation/minimum-size model as Resize mode; each grid row/column resizes independently.
+- Drag tiled dividers to resize only the boundary segment under the pointer using the same rectangulation/band-propagation/minimum-size model as Resize mode; each grid row/column resizes independently, and perpendicular resizes rebalance shared bands so the tiling stays hole-free.
 - Drag a float title bar to move; drag sides/corners to resize.
 - Wheel scrolls terminal history, or passes through to applications that enable mouse reporting (`1000/1002/1006` modes). Coordinates are translated into the pane's inner grid.
 - Menus, Session Manager, and Notification history capture the pointer while open; clicking outside closes them.

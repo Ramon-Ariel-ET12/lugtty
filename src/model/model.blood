@@ -497,6 +497,33 @@ priv struct Measure {
     pub value: u64,
 }
 
+@derive(Copy)
+priv struct FMeasure {
+    pub id: u64,
+    pub value: f64,
+}
+
+priv fn f_abs(x: f64) -> f64 {
+    if x < 0.0f64 { - x } else { x }
+}
+
+priv fn find_fmeasure(vals: Vec<FMeasure>, id: u64) -> f64 {
+    for m in vals {
+        if m.id == id { return m.value }
+    }
+    0.0f64
+}
+
+priv fn put_fmeasure(mut vals: Vec<FMeasure>, id: u64, value: f64) {
+    for i in 0..vals.len() {
+        if vals[i].id == id {
+            vals[i].value = value
+            return
+        }
+    }
+    vals.push(FMeasure { id, value })
+}
+
 priv fn find_measure(measures: Vec<Measure>, id: u64) -> Option<u64> {
     for m in measures {
         if m.id == id { return .Some(m.value) }
@@ -505,16 +532,6 @@ priv fn find_measure(measures: Vec<Measure>, id: u64) -> Option<u64> {
 }
 
 priv fn put_measure(mut measures: Vec<Measure>, id: u64, value: u64) {
-    for i in 0..measures.len() {
-        if measures[i].id == id {
-            measures[i].value = value
-            return
-        }
-    }
-    measures.push(Measure { id, value })
-}
-
-priv fn add_measure(mut measures: Vec<Measure>, id: u64, value: u64) {
     for i in 0..measures.len() {
         if measures[i].id == id {
             measures[i].value = value
@@ -566,7 +583,6 @@ priv fn band_sort_members(w: Window, mut ids: Vec<u64>, horizontal_strips: bool)
         let id = ids[i]
         let key = pane_axis_pos(w, id, horizontal_strips)
         let j = i
-        let jj = j
         while j > 0u64 {
             let prev = ids[j - 1u64]
             let pk = pane_axis_pos(w, prev, horizontal_strips)
@@ -577,350 +593,351 @@ priv fn band_sort_members(w: Window, mut ids: Vec<u64>, horizontal_strips: bool)
                 break
             }
         }
-        ids[jj] = id
+        ids[j] = id
         i += 1u64
     }
 }
 
 /// Builds perpendicular bands for one axis from the current tiled geometry.
-/// `horizontal_strips` true means bands stacked along y, resized along x.
-priv fn axis_bands(w: Window, horizontal_strips: bool) -> Vec<Band> {
+/// `horizontal` true means bands stacked along y, resized along x.
+/// A band is kept only when its panes actually divide the full axis; single
+/// pane bands created by a perpendicular divider gap are ignored.
+priv fn tiled_bands(w: Window, horizontal: bool) -> Vec<Band> {
     let out = Vec.new<Band>()
+    let area = w.area
     let bounds = Vec.new<u64>()
+    if horizontal {
+        bounds.push(area.y)
+        bounds.push(area.y + area.height)
+    } else {
+        bounds.push(area.x)
+        bounds.push(area.x + area.width)
+    }
     for pi in 0..w.panes.len() {
         if w.panes[pi].floating { continue }
         let r = w.panes[pi].tiled_rect
         if r.width == 0u64 || r.height == 0u64 { continue }
-        let s0 = if horizontal_strips { r.y } else { r.x }
-        let s1 = s0 + (if horizontal_strips { r.height } else { r.width })
+        let s0 = if horizontal { r.y } else { r.x }
+        let s1 = s0 + (if horizontal { r.height } else { r.width })
         bounds.push(s0)
         bounds.push(s1)
     }
     sort_bounds(mut bounds)
     let uniq = dedup_sorted(mut bounds)
+    let full = if horizontal { area.width } else { area.height }
     for bi in 0..uniq.len() {
         if bi + 1u64 >= uniq.len() { break }
         let a = uniq[bi]
         let b = uniq[bi + 1u64]
         if b <= a { continue }
         let members = Vec.new<u64>()
-        let any = false
-        let all_span = true
         for pi in 0..w.panes.len() {
             if w.panes[pi].floating { continue }
             let r = w.panes[pi].tiled_rect
             if r.width == 0u64 || r.height == 0u64 { continue }
-            let s0 = if horizontal_strips { r.y } else { r.x }
-            let s1 = s0 + (if horizontal_strips { r.height } else { r.width })
+            let s0 = if horizontal { r.y } else { r.x }
+            let s1 = s0 + (if horizontal { r.height } else { r.width })
             if s0 < b && s1 > a {
-                any = true
                 members.push(w.panes[pi].id)
-                if !(s0 < a && s1 > b) {
-                    all_span = false
-                }
             }
         }
-        // Empty gap rows/columns and rows covered only by a pane that spans
-        // across junctions are not independent layout bands.
-        if any && !all_span {
-            band_sort_members(w, mut members, horizontal_strips)
-            out.push(Band { a, b, panes: members })
+        if members.len() == 0u64 { continue }
+        if members.len() == 1u64 {
+            let pid = members[0u64]
+            let size = if find_pane_index(w, pid) is .Some(pi) {
+                if horizontal { w.panes[pi].tiled_rect.width } else { w.panes[pi].tiled_rect.height }
+            } else { 0u64 }
+            if size != full { continue }
         }
+        band_sort_members(w, mut members, horizontal)
+        out.push(Band { a, b, panes: members })
     }
     out
 }
 
-priv fn weight_of(w: Window, pid: u64, horizontal: bool) -> u64 {
-    match find_pane_index(w, pid) {
-        .Some(pi) => {
-            let wv = if horizontal { w.panes[pi].x_weight } else { w.panes[pi].y_weight }
-            if wv < 1u64 { 1u64 } else { wv }
-        }
-        .None => 1u64,
-    }
-}
-
-/// Proportional integer allocation with a hard minimum and largest-remainder
-/// distribution so band totals always equal `total` exactly.
-priv fn allocate_proportional(w: Window, ids: Vec<u64>, total: u64, min_cells: u64, horizontal: bool, mut out: Vec<Measure>) {
-    let n = ids.len()
-    if n == 0u64 { return }
-    let floor_total = min_cells * n
-    if total < floor_total {
-        // Degenerate tiny band: split cells evenly, never zero unless there
-        // are literally fewer cells than panes.
-        let base = total / n
-        let extra = total % n
-        for i in 0..n {
-            let v = base + (if i < extra { 1u64 } else { 0u64 })
-            put_measure(mut out, ids[i], v)
-        }
-        return
-    }
-    let sum_w = 0u64
-    for id in ids { sum_w += weight_of(w, id, horizontal) }
-    if sum_w == 0u64 { return }
-    let raw = Vec.new<Measure>()
-    for i in 0..n {
-        let id = ids[i]
-        let wv = weight_of(w, id, horizontal)
-        let share = (total * wv) / sum_w
-        let share = if share < min_cells { min_cells } else { share }
-        raw.push(Measure { id, value: share })
-    }
-    let sum = 0u64
-    for m in raw { sum += m.value }
-    if sum < total {
-        let diff = total - sum
-        let bump_count = if diff > n { n } else { diff }
-        let used = Vec.new<u64>()
-        let k: u64 = 0u64
-        while k < bump_count {
-            let best_idx: u64 = 999999u64
-            let best_rem: u64 = 0u64
-            let best_id: u64 = 0u64
-            for i in 0..n {
-                if used.contains(i) { continue }
-                let id = raw[i].id
-                let wv = weight_of(w, id, horizontal)
-                let rem = (total * wv) % sum_w
-                if best_idx == 999999u64 || rem > best_rem || (rem == best_rem && id < best_id) {
-                    best_idx = i
-                    best_rem = rem
-                    best_id = id
-                }
-            }
-            if best_idx == 999999u64 { break }
-            raw[best_idx].value += 1u64
-            used.push(best_idx)
-            k += 1u64
-        }
-        // If min-clamps made the leftover larger than one per pane, cycle
-        // through panes deterministically until the total is exact.
-        let pass: u64 = 0u64
-        while sum_measures(raw) < total && pass < total + n {
-            for i in 0..n {
-                if sum_measures(raw) >= total { break }
-                raw[i].value += 1u64
-            }
-            pass += 1u64
-        }
-    } else if sum > total {
-        let taken: u64 = 0u64
-        let guard: u64 = 0u64
-        while sum_measures(raw) > total && guard < total * n + 100u64 {
-            for i in 0..n {
-                if sum_measures(raw) <= total { break }
-                if raw[i].value > min_cells {
-                    raw[i].value -= 1u64
-                }
-            }
-            guard += 1u64
-        }
-        let _ = taken
-    }
-    for m in raw {
-        put_measure(mut out, m.id, m.value)
-    }
-}
-
-priv fn sum_measures(measures: Vec<Measure>) -> u64 {
+priv fn band_measure_sum(measures: Vec<Measure>, ids: Vec<u64>) -> u64 {
     let total = 0u64
-    for m in measures { total += m.value }
+    for id in ids {
+        if find_measure(measures, id) is .Some(v) { total += v }
+    }
     total
 }
 
-priv fn solve_axis(mut w: Window, horizontal: bool) {
-    let bands = axis_bands(w, horizontal)
-    let nb = bands.len()
-    if nb == 0u64 { return }
-    let area = w.area
-    let extent = if horizontal { area.width } else { area.height }
-    let min_cells = if horizontal { TILE_MIN_COLS } else { TILE_MIN_ROWS }
-    // Count band membership to identify panes spanning several bands.
-    let membership = Vec.new<Measure>()
-    for bi in 0..nb {
-        let band = bands[bi]
-        for pi in 0..band.panes.len() {
-            let id = band.panes[pi]
-            let cur = find_measure(membership, id) ?? 0u64
-            put_measure(mut membership, id, cur + 1u64)
+/// Projects one band's sizes onto the target sum while preserving relative
+/// proportions and enforcing a shared floor (Zellij's percent-constraint
+/// equivalent, with integer-friendly convergence).
+priv fn project_band(mut vals: Vec<FMeasure>, ids: Vec<u64>, target: f64, min_cells: f64) {
+    let n = ids.len()
+    if n == 0u64 { return }
+    let nf = n.to_f64()
+    let even = target / nf
+    let floor = if min_cells < even { min_cells } else { even }
+    let sum = 0.0f64
+    for pid in ids { sum += find_fmeasure(vals, pid) }
+    if sum <= 0.0000001f64 {
+        for pid in ids { put_fmeasure(mut vals, pid, even) }
+        return
+    }
+    for pid in ids {
+        let old = find_fmeasure(vals, pid)
+        let nv = old * target / sum
+        put_fmeasure(mut vals, pid, if nv < floor { floor } else { nv })
+    }
+    let s = 0.0f64
+    for pid in ids { s += find_fmeasure(vals, pid) }
+    if s < target - 0.000001f64 {
+        let deficit = target - s
+        let avail = 0.0f64
+        for pid in ids {
+            let over = find_fmeasure(vals, pid) - floor
+            if over > 0.0f64 { avail += over }
         }
-    }
-    // Consensus measure for shared panes (first proportional pass).
-    let shared = Vec.new<u64>()
-    for m in membership {
-        if m.value > 1u64 { shared.push(m.id) }
-    }
-    let fixed = Vec.new<Measure>()
-    for sid in shared {
-        let sum_w_total = 0u64
-        let count: u64 = 0u64
-        for bi in 0..nb {
-            let band = bands[bi]
-            let has = false
-            let sum_w = 0u64
-            for pid in band.panes {
-                if pid == sid { has = true }
-                sum_w += weight_of(w, pid, horizontal)
-            }
-            if has {
-                let gaps = if band.panes.len() > 0u64 { band.panes.len() - 1u64 } else { 0u64 }
-                let usable = if extent > gaps { extent - gaps } else { 0u64 }
-                let wv = weight_of(w, sid, horizontal)
-                let desired = if sum_w > 0u64 { (usable * wv + sum_w / 2u64) / sum_w } else { 0u64 }
-                sum_w_total += desired
-                count += 1u64
-            }
-        }
-        let avg = if count > 0u64 { sum_w_total / count } else { 0u64 }
-        let avg = if avg < min_cells { min_cells } else { avg }
-        fixed.push(Measure { id: sid, value: avg })
-    }
-    let measures = Vec.new<Measure>()
-    for sid in shared {
-        let fv = find_measure(fixed, sid) ?? min_cells
-        put_measure(mut measures, sid, fv)
-    }
-    for bi in 0..nb {
-        let band = bands[bi]
-        let count = band.panes.len()
-        if count == 0u64 { continue }
-        let gaps = count - 1u64
-        let usable = if extent > gaps { extent - gaps } else { 0u64 }
-        let local_ids = Vec.new<u64>()
-        let fixed_sum = 0u64
-        let fixed_count: u64 = 0u64
-        for pid in band.panes {
-            let mult = find_measure(membership, pid) ?? 1u64
-            if mult > 1u64 {
-                let fv = find_measure(measures, pid) ?? min_cells
-                fixed_sum += fv
-                fixed_count += 1u64
-            } else {
-                local_ids.push(pid)
-            }
-        }
-        if fixed_count == 0u64 {
-            allocate_proportional(w, band.panes, usable, min_cells, horizontal, mut measures)
-        } else if local_ids.len() == 0u64 {
-            // All panes here are spanning panes with consensus measures. If
-            // rounding left a cell over, absorb it into the largest pane.
-            if fixed_sum < usable {
-                let pid0 = band.panes[0u64]
-                let cur = find_measure(measures, pid0) ?? min_cells
-                put_measure(mut measures, pid0, cur + (usable - fixed_sum))
+        if avail > 0.000001f64 {
+            for pid in ids {
+                let cur = find_fmeasure(vals, pid)
+                let over = cur - floor
+                if over > 0.0f64 {
+                    put_fmeasure(mut vals, pid, cur + over * deficit / avail)
+                }
             }
         } else {
-            let min_local = min_cells * local_ids.len()
-            let mut_fixed_sum = fixed_sum
-            if usable < mut_fixed_sum + min_local {
-                // Degenerate squeeze: allocate the whole band proportionally
-                // instead of leaving a negative remainder.
-                allocate_proportional(w, band.panes, usable, min_cells, horizontal, mut measures)
-            } else {
-                let remaining = usable - mut_fixed_sum
-                allocate_proportional(w, local_ids, remaining, min_cells, horizontal, mut measures)
+            let each = deficit / nf
+            for pid in ids {
+                let cur = find_fmeasure(vals, pid)
+                put_fmeasure(mut vals, pid, cur + each)
+            }
+        }
+    } else if s > target + 0.000001f64 {
+        let excess = s - target
+        let avail = 0.0f64
+        for pid in ids {
+            let over = find_fmeasure(vals, pid) - floor
+            if over > 0.0f64 { avail += over }
+        }
+        if avail > 0.000001f64 {
+            for pid in ids {
+                let cur = find_fmeasure(vals, pid)
+                let over = cur - floor
+                if over > 0.0f64 {
+                    let nv = cur - over * excess / avail
+                    put_fmeasure(mut vals, pid, if nv < floor { floor } else { nv })
+                }
             }
         }
     }
-    // Assign positions within each band using the solved widths/heights.
-    for bi in 0..nb {
+}
+
+/// Solves one axis globally so every perpendicular band fills the available
+/// extent (minus one-cell gaps). Shared panes couple bands; the iterative
+/// projection converges on valid, hole-free rectangulations. Integer sizes
+/// are obtained by floor plus interval-aware rounding and exact repair.
+priv fn solve_axis(mut w: Window, horizontal: bool) -> bool {
+    let bands = tiled_bands(w, horizontal)
+    if bands.len() == 0u64 { return true }
+    let area = w.area
+    let extent_u = if horizontal { area.width } else { area.height }
+    let min_u = if horizontal { TILE_MIN_COLS } else { TILE_MIN_ROWS }
+    let min_f = min_u.to_f64()
+    let ids = Vec.new<u64>()
+    let vals = Vec.new<FMeasure>()
+    for pi in 0..w.panes.len() {
+        if w.panes[pi].floating { continue }
+        let r = w.panes[pi].tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        let pid = w.panes[pi].id
+        let size = if horizontal { r.width } else { r.height }
+        ids.push(pid)
+        vals.push(FMeasure { id: pid, value: size.to_f64() })
+    }
+    if ids.len() == 0u64 { return true }
+    let iter = 0u64
+    let converged = false
+    while iter < 400u64 && !converged {
+        let max_err = 0.0f64
+        for bi in 0..bands.len() {
+            let band = bands[bi]
+            let n = band.panes.len()
+            if n == 0u64 { continue }
+            let gaps = n - 1u64
+            let target_u = if extent_u > gaps { extent_u - gaps } else { 0u64 }
+            let target_f = target_u.to_f64()
+            let sum = 0.0f64
+            for pid in band.panes { sum += find_fmeasure(vals, pid) }
+            let err = f_abs(sum - target_f)
+            if err > max_err { max_err = err }
+            if err > 0.00001f64 {
+                project_band(mut vals, band.panes, target_f, min_f)
+            }
+        }
+        if max_err < 0.0002f64 {
+            converged = true
+        } else {
+            iter += 1u64
+        }
+    }
+    // Effective floor per pane: preserve the tiling minimum unless a band is
+    // too small to honor it for every member.
+    let floors = Vec.new<Measure>()
+    for pid in ids {
+        let floor_u = min_u
+        for bi in 0..bands.len() {
+            let band = bands[bi]
+            if band.panes.contains(pid) {
+                let n = band.panes.len()
+                let gaps = if n > 0u64 { n - 1u64 } else { 0u64 }
+                let target_u = if extent_u > gaps { extent_u - gaps } else { 0u64 }
+                if target_u < min_u * n { floor_u = 1u64 }
+            }
+        }
+        put_measure(mut floors, pid, floor_u)
+    }
+    let ints = Vec.new<Measure>()
+    let fracs = Vec.new<FMeasure>()
+    for m in vals {
+        let fl = if m.value > 0.0f64 { m.value.to_u64() } else { 0u64 }
+        let floor_u = find_measure(floors, m.id) ?? 1u64
+        let iv = if fl < floor_u { floor_u } else { fl }
+        put_measure(mut ints, m.id, iv)
+        fracs.push(FMeasure { id: m.id, value: m.value - fl.to_f64() })
+    }
+    // Round up the largest fractional parts first, only when every band the
+    // pane belongs to still needs cells.
+    let order = Vec.new<u64>()
+    for pid in ids { order.push(pid) }
+    let sorted = false
+    while !sorted {
+        sorted = true
+        let i = 1u64
+        while i < order.len() {
+            let a = order[i - 1u64]
+            let b = order[i]
+            let fa = find_fmeasure(fracs, a)
+            let fb = find_fmeasure(fracs, b)
+            if fb > fa || (fb == fa && b < a) {
+                order[i - 1u64] = b
+                order[i] = a
+                sorted = false
+            }
+            i += 1u64
+        }
+    }
+    for pid in order {
+        if find_fmeasure(fracs, pid) <= 0.000001f64 { continue }
+        let can = for bi in 0..bands.len() {
+            let band = bands[bi]
+            if band.panes.contains(pid) {
+                let n = band.panes.len()
+                let gaps = if n > 0u64 { n - 1u64 } else { 0u64 }
+                let target_u = if extent_u > gaps { extent_u - gaps } else { 0u64 }
+                if band_measure_sum(ints, band.panes) >= target_u {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if can {
+            let cur = find_measure(ints, pid) ?? 0u64
+            put_measure(mut ints, pid, cur + 1u64)
+        }
+    }
+    // Exact integer repair: only accept moves that strictly reduce the total
+    // absolute band residual, so trimming always terminates.
+    let guard = 0u64
+    let ok = false
+    while guard < 4000u64 {
+        let total_err = 0u64
+        let bad_bi = 999999u64
+        let bad_add = true
+        let bi = 0u64
+        while bi < bands.len() {
+            let band = bands[bi]
+            let n = band.panes.len()
+            if n > 0u64 {
+                let gaps = n - 1u64
+                let target_u = if extent_u > gaps { extent_u - gaps } else { 0u64 }
+                let sum = band_measure_sum(ints, band.panes)
+                if sum < target_u {
+                    total_err += target_u - sum
+                    if bad_bi == 999999u64 { bad_bi = bi; bad_add = true }
+                } else if sum > target_u {
+                    total_err += sum - target_u
+                    if bad_bi == 999999u64 { bad_bi = bi; bad_add = false }
+                }
+            }
+            bi += 1u64
+        }
+        if bad_bi == 999999u64 {
+            ok = true
+            break
+        }
+        let found = false
+        let best_id = 0u64
+        let best_err = total_err + 1u64
+        let band = bands[bad_bi]
+        for pid in band.panes {
+            let cur = find_measure(ints, pid) ?? 1u64
+            let floor_u = find_measure(floors, pid) ?? 1u64
+            if !bad_add && cur <= floor_u { continue }
+            let nv = if bad_add { cur + 1u64 } else { cur - 1u64 }
+            put_measure(mut ints, pid, nv)
+            let ne = 0u64
+            for bj in 0..bands.len() {
+                let bb = bands[bj]
+                let nn = bb.panes.len()
+                if nn > 0u64 {
+                    let gg = nn - 1u64
+                    let tt = if extent_u > gg { extent_u - gg } else { 0u64 }
+                    let ss = band_measure_sum(ints, bb.panes)
+                    if ss < tt { ne += tt - ss } else { ne += ss - tt }
+                }
+            }
+            if !found || ne < best_err {
+                found = true
+                best_id = pid
+                best_err = ne
+            }
+            put_measure(mut ints, pid, cur)
+        }
+        if !found || best_err >= total_err { break }
+        let cur = find_measure(ints, best_id) ?? 1u64
+        let nv = if bad_add { cur + 1u64 } else { cur - 1u64 }
+        put_measure(mut ints, best_id, nv)
+        guard += 1u64
+    }
+    if !ok { return false }
+    for bi in 0..bands.len() {
         let band = bands[bi]
-        let band_origin = if horizontal { area.x } else { area.y }
-        let band_limit = if horizontal { band.b } else { band.a }
-        let _ = band_limit
-        let cursor = band_origin
+        let origin = if horizontal { area.x } else { area.y }
+        let cursor = origin
         for pid in band.panes {
             let pidx = find_pane_index(w, pid) ?? 999999u64
             if pidx >= w.panes.len() { continue }
-            let size = find_measure(measures, pid) ?? min_cells
+            let size = find_measure(ints, pid) ?? 1u64
             let old = w.panes[pidx].tiled_rect
             if horizontal {
-                let nr = Rect { x: cursor, y: old.y, width: size, height: old.height }
-                // Preserve the pane's perpendicular span; it is solved on the
-                // other axis. Use the band's span for perp geometry.
-                let band_r = Rect { x: cursor, y: band.a, width: size, height: band.b - band.a }
-                let _ = nr
-                w.panes[pidx].tiled_rect = band_r
+                w.panes[pidx].tiled_rect = Rect { x: cursor, y: old.y, width: size, height: old.height }
             } else {
-                let nr = Rect { x: old.x, y: cursor, width: old.width, height: size }
-                let _ = nr
-                let band_r = Rect { x: band.a, y: cursor, width: band.b - band.a, height: size }
-                w.panes[pidx].tiled_rect = band_r
+                w.panes[pidx].tiled_rect = Rect { x: old.x, y: cursor, width: old.width, height: size }
             }
             cursor += size + 1u64
         }
     }
-    // A pane spanning several bands was assigned its perpendicular span from
-    // whichever band ran last; restore its perpendicular extent to the union
-    // of all bands it belongs to so its rectangle stays rectangular.
-    for pi in 0..w.panes.len() {
-        if w.panes[pi].floating { continue }
-        let pid = w.panes[pi].id
-        let intersected = false
-        let pmin = std.u64.MAX
-        let pmax: u64 = 0u64
-        for bi in 0..nb {
-            let band = bands[bi]
-            if band.panes.contains(pid) {
-                // Band bounds are along the perpendicular axis.
-                if !intersected || band.a < pmin {
-                    pmin = band.a
-                }
-                intersected = true
-                if band.b > pmax { pmax = band.b }
-            }
-        }
-        if intersected && pmax > pmin {
-            let old = w.panes[pi].tiled_rect
-            if horizontal {
-                w.panes[pi].tiled_rect = Rect { x: old.x, y: pmin, width: old.width, height: pmax - pmin }
-            } else {
-                w.panes[pi].tiled_rect = Rect { x: pmin, y: old.y, width: pmax - pmin, height: old.height }
-            }
-        }
-    }
+    true
 }
 
 /// Recomputes normalized layout weights from the current tiled rectangles.
 priv fn recompute_weights(mut w: Window) {
-    let xb = axis_bands(w, true)
+    let area = w.area
+    let uw = if area.width > 0u64 { area.width } else { 1u64 }
+    let uh = if area.height > 0u64 { area.height } else { 1u64 }
     for pi in 0..w.panes.len() {
         if w.panes[pi].floating { continue }
-        w.panes[pi].x_weight = 1u64
-        w.panes[pi].y_weight = 1u64
-    }
-    for bi in 0..xb.len() {
-        let band = xb[bi]
-        let n = band.panes.len()
-        if n == 0u64 { continue }
-        let gaps = n - 1u64
-        let usable = if w.area.width > gaps { w.area.width - gaps } else { 1u64 }
-        let usable = if usable == 0u64 { 1u64 } else { usable }
-        for pid in band.panes {
-            if find_pane_index(w, pid) is .Some(pi) {
-                let width = w.panes[pi].tiled_rect.width
-                let wv = (width * 10000u64) / usable
-                if wv > w.panes[pi].x_weight { w.panes[pi].x_weight = wv }
-            }
-        }
-    }
-    let yb = axis_bands(w, false)
-    for bi in 0..yb.len() {
-        let band = yb[bi]
-        let n = band.panes.len()
-        if n == 0u64 { continue }
-        let gaps = n - 1u64
-        let usable = if w.area.height > gaps { w.area.height - gaps } else { 1u64 }
-        let usable = if usable == 0u64 { 1u64 } else { usable }
-        for pid in band.panes {
-            if find_pane_index(w, pid) is .Some(pi) {
-                let height = w.panes[pi].tiled_rect.height
-                let wv = (height * 10000u64) / usable
-                if wv > w.panes[pi].y_weight { w.panes[pi].y_weight = wv }
-            }
-        }
+        let r = w.panes[pi].tiled_rect
+        let wv = (r.width * 10000u64) / uw
+        let hv = (r.height * 10000u64) / uh
+        w.panes[pi].x_weight = if wv < 1u64 { 1u64 } else { wv }
+        w.panes[pi].y_weight = if hv < 1u64 { 1u64 } else { hv }
     }
 }
 
@@ -1004,6 +1021,7 @@ priv fn relayout_from_tree(mut w: Window) {
 }
 
 pub fn Window.relayout(mut w: Window, area: Rect) {
+    let old_area = w.area
     w.area = area
     if w.tiled_count() > 0u64 {
         // Newly constructed layout windows carry a split tree but no pane
@@ -1028,13 +1046,41 @@ pub fn Window.relayout(mut w: Window, area: Rect) {
             }
             recompute_weights(mut w)
         } else {
-            // Keep the topology captured by the current rects and re-solve both
-            // axes from the stored weights. This handles arbitrary T-junctions
-            // and independent grid rows/columns without resetting them to a
-            // guillotine split tree.
-            solve_axis(mut w, true)
-            solve_axis(mut w, false)
-            recompute_weights(mut w)
+            // Map the existing rectangulation into the new area first so both
+            // perpendicular band solvers only see in-bounds geometry.
+            if old_area.width > 0u64 && old_area.height > 0u64
+                && (old_area.x != area.x || old_area.y != area.y
+                    || old_area.width != area.width || old_area.height != area.height) {
+                for i in 0..w.panes.len() {
+                    if w.panes[i].floating { continue }
+                    let r = w.panes[i].tiled_rect
+                    if r.width == 0u64 || r.height == 0u64 { continue }
+                    let rel_x = if r.x >= old_area.x { r.x - old_area.x } else { 0u64 }
+                    let rel_y = if r.y >= old_area.y { r.y - old_area.y } else { 0u64 }
+                    let nx = area.x + (rel_x * area.width) / old_area.width
+                    let ny = area.y + (rel_y * area.height) / old_area.height
+                    let mut_w = (r.width * area.width) / old_area.width
+                    let mut_h = (r.height * area.height) / old_area.height
+                    let nw = if mut_w < 1u64 { 1u64 } else { mut_w }
+                    let nh = if mut_h < 1u64 { 1u64 } else { mut_h }
+                    let max_x = area.x + area.width
+                    let max_y = area.y + area.height
+                    let fx = if nx < max_x { nx } else if max_x > 0u64 { max_x - 1u64 } else { 0u64 }
+                    let fy = if ny < max_y { ny } else if max_y > 0u64 { max_y - 1u64 } else { 0u64 }
+                    let fw = if fx + nw <= max_x { nw } else if max_x > fx { max_x - fx } else { 1u64 }
+                    let fh = if fy + nh <= max_y { nh } else if max_y > fy { max_y - fy } else { 1u64 }
+                    w.panes[i].tiled_rect = Rect { x: fx, y: fy, width: fw, height: fh }
+                }
+            }
+            // Re-solve both axes from the mapped topology; shared bands keep
+            // the layout hole-free and preserve relative proportions.
+            let solved_w = solve_axis(mut w, true)
+            let solved_h = solve_axis(mut w, false)
+            if !solved_w || !solved_h {
+                relayout_from_tree(mut w)
+            } else {
+                recompute_weights(mut w)
+            }
         }
     }
     // Floats live in window coordinates and must follow terminal resizes:
@@ -1909,6 +1955,8 @@ priv fn apply_edge_resize(mut w: Window, dir: Direction, increase: bool, delta: 
             }
         }
     }
+    let saved = Vec.new<Rect>()
+    for pi in 0..w.panes.len() { saved.push(w.panes[pi].tiled_rect) }
     for pid in active_side {
         if find_pane_index(w, pid) is .Some(pi) {
             let r = w.panes[pi].tiled_rect
@@ -1964,6 +2012,12 @@ priv fn apply_edge_resize(mut w: Window, dir: Direction, increase: bool, delta: 
             }
             w.panes[pi].tiled_rect = nr
         }
+    }
+    // Propagate the move through every shared band so aligned borders stay
+    // valid and no hole/overlap can be introduced by perpendicular resizes.
+    if !solve_axis(mut w, horizontal) {
+        for pi in 0..w.panes.len() { w.panes[pi].tiled_rect = saved[pi] }
+        return false
     }
     recompute_weights(mut w)
     true
@@ -2402,6 +2456,8 @@ pub fn Window.resize_split_to_rebased(mut w: Window, boundary_id: u64, x: u64, y
     if new_gap == old_fixed { return (false, rebased) }
     let delta = if new_gap > old_fixed { new_gap - old_fixed } else { old_fixed - new_gap }
     let grow = new_gap > old_fixed
+    let saved = Vec.new<Rect>()
+    for pi in 0..w.panes.len() { saved.push(w.panes[pi].tiled_rect) }
     for pid in before {
         if find_pane_index(w, pid) is .Some(pi) {
             let r = w.panes[pi].tiled_rect
@@ -2423,6 +2479,10 @@ pub fn Window.resize_split_to_rebased(mut w: Window, boundary_id: u64, x: u64, y
             }
             w.panes[pi].tiled_rect = nr
         }
+    }
+    if !solve_axis(mut w, !horizontal_boundary) {
+        for pi in 0..w.panes.len() { w.panes[pi].tiled_rect = saved[pi] }
+        return (false, encode_boundary(horizontal_boundary, old_fixed, lo, hi))
     }
     recompute_weights(mut w)
     (true, rebased)
