@@ -14,6 +14,7 @@ pub enum Error {
     DuplicateSession(str),
     InvalidSessionName,
     InvalidState,
+    NestedAttach,
 }
 
 pub fn Error.code(e: Error) -> i64 {
@@ -28,6 +29,7 @@ pub fn Error.code(e: Error) -> i64 {
         Error.NotFound => -32004,
         Error.DuplicateSession(_) => -32005,
         Error.InvalidSessionName => -32006,
+        Error.NestedAttach => -32007,
         Error.InvalidState => -32009,
     }
 }
@@ -44,6 +46,7 @@ pub fn Error.kind(e: Error) -> str {
         Error.NotFound => "not_found",
         Error.DuplicateSession(_) => "duplicate_session",
         Error.InvalidSessionName => "invalid_session_name",
+        Error.NestedAttach => "nested_attach",
         Error.InvalidState => "invalid_state",
     }
 }
@@ -61,6 +64,7 @@ pub fn Error.message(e: Error) -> str {
         Error.NotFound => "object not found",
         Error.DuplicateSession(name) => "session '$name' already exists",
         Error.InvalidSessionName => "invalid session name: use 1-64 characters without spaces or '/'",
+        Error.NestedAttach => "cannot attach to a session from inside an active Lugtty session window; detach or use a separate terminal",
         Error.InvalidState => "operation is not valid in the current state",
     }
 }
@@ -103,6 +107,8 @@ pub enum Command {
 pub struct Request {
     pub id: u64,
     pub command: Command,
+    pub origin_server: str,
+    pub origin_session: u64,
 }
 
 priv fn axis_name(axis: lugtty.model.Axis) -> str {
@@ -393,7 +399,9 @@ priv fn parse_inner(line: str) -> Request fails { std.json.Bad, Error } {
         "state.snapshot" => Command.StateSnapshot,
         _ => fail Error.UnknownMethod,
     }
-    Request { id, command }
+    let origin_server = c.opt_str("origin_server")? ?? ""
+    let origin_session = c.opt_u64("origin_session")? ?? 0u64
+    Request { id, command, origin_server, origin_session }
 }
 
 pub fn decode_request(line: str) -> Request fails { Error } {
@@ -659,6 +667,32 @@ pub fn encode_request(id: u64, move command: Command) -> str {
         },
         Command.ServerShutdown => "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"server.shutdown\",\"params\":{}}",
         Command.StateSnapshot => "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"state.snapshot\",\"params\":{}}",
+    }
+}
+
+/// Encodes an attach request with optional originating client context. When
+/// `origin_server` matches the receiving server and `origin_session` is
+/// non-zero, the server rejects attaches that would nest a session inside
+/// itself (or create a session containment cycle).
+pub fn encode_attach_request(id: u64, move command: Command, origin_server: str, origin_session: u64) -> str {
+    let origin_json = if origin_server.len() > 0 {
+        ",\"origin_server\":${std.json.encode(origin_server)},\"origin_session\":${origin_session}"
+    } else {
+        ""
+    }
+    match command {
+        Command.Attach { session, name, cols, rows } => {
+            let session_json = if session.len() > 0 { "\"session\":${std.json.encode(session)}," } else { "" }
+            let params = "{${session_json}\"name\":${std.json.encode(name)},\"cols\":${cols},\"rows\":${rows}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"attach\",\"params\":${params}${origin_json}}"
+        },
+        Command.AttachOrCreate { session, name, cols, rows, shell } => {
+            let session_json = if session.len() > 0 { "\"session\":${std.json.encode(session)}," } else { "" }
+            let shell_json = if shell.len() > 0 { ",\"shell\":${std.json.encode(shell)}" } else { "" }
+            let params = "{${session_json}\"name\":${std.json.encode(name)},\"cols\":${cols},\"rows\":${rows}${shell_json}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session.attach-or-create\",\"params\":${params}${origin_json}}"
+        },
+        other => encode_request(id, move other),
     }
 }
 

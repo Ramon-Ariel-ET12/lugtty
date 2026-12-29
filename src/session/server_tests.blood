@@ -183,6 +183,11 @@ layout "t" {
     assert s.windows[wi].pane_count() == 3
     assert s.windows[wi].floating_count() == 1
     assert s.sessions[0].active_window == applied.window
+    let ar = s.windows[wi].pane_rect(applied.panes[0])?
+    let br = s.windows[wi].pane_rect(applied.panes[1])?
+    assert ar.width > 0u64 && ar.height > 0u64
+    assert br.width > 0u64 && br.height > 0u64
+    assert ar.x + ar.width + 1u64 == br.x
     let aidx = s.windows[wi].pane_index(applied.panes[0]) ?? 99
     let apane = s.windows[wi].panes[aidx]
     assert apane.argv.len() == 2

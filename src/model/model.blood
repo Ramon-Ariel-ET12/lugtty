@@ -101,10 +101,9 @@ priv fn overlap_len(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
 
 // Minimum viable tiled pane dimensions (terminal cells). These are enforced
 // by split creation, resizing, mouse divider drags and terminal relayout.
-// Minimum tiled footprint including the one-cell rounded pane card frame,
-// leaving at least a 3x2 terminal content area after the frame inset.
-pub const TILE_MIN_COLS: u64 = 5u64;
-pub const TILE_MIN_ROWS: u64 = 4u64;
+// Tiled panes use the terminal cells directly (no inset frame).
+pub const TILE_MIN_COLS: u64 = 4u64;
+pub const TILE_MIN_ROWS: u64 = 2u64;
 
 pub fn tile_min_for(axis: Axis) -> u64 {
     match axis {
@@ -303,6 +302,13 @@ pub struct Pane {
     pub z_index: u64,
     pub exit_status: Option<i64>,
     pub status: AgentStatus,
+    // Authoritative tiled rectangle and per-axis layout weights. The split
+    // tree tracks structural parentage (for split/close/float return); tiled
+    // geometry is a general rectangulation so one row/column segment can
+    // resize independently like Zellij.
+    pub tiled_rect: Rect,
+    pub x_weight: u64,
+    pub y_weight: u64,
     // Lightweight tiled-return record: where this pane sat before floating,
     // so toggling back restores the previous split instead of guessing 50/50.
     pub return_sibling: u64,
@@ -328,6 +334,9 @@ pub fn Pane.new(id: u64, title: str, command: str) -> Pane {
         z_index: 0,
         exit_status: .None,
         status: AgentStatus.None,
+        tiled_rect: Rect.empty(),
+        x_weight: 10000u64,
+        y_weight: 10000u64,
         return_sibling: 0u64,
         return_axis: .Columns,
         return_ratio_bp: 5000u64,
@@ -476,6 +485,445 @@ priv fn choose_active_pane(w: Window) -> u64 {
     }
 }
 
+priv struct Band {
+    pub a: u64,
+    pub b: u64,
+    pub panes: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct Measure {
+    pub id: u64,
+    pub value: u64,
+}
+
+priv fn find_measure(measures: Vec<Measure>, id: u64) -> Option<u64> {
+    for m in measures {
+        if m.id == id { return .Some(m.value) }
+    }
+    .None
+}
+
+priv fn put_measure(mut measures: Vec<Measure>, id: u64, value: u64) {
+    for i in 0..measures.len() {
+        if measures[i].id == id {
+            measures[i].value = value
+            return
+        }
+    }
+    measures.push(Measure { id, value })
+}
+
+priv fn add_measure(mut measures: Vec<Measure>, id: u64, value: u64) {
+    for i in 0..measures.len() {
+        if measures[i].id == id {
+            measures[i].value = value
+            return
+        }
+    }
+    measures.push(Measure { id, value })
+}
+
+priv fn sort_bounds(mut vals: Vec<u64>) {
+    let i: u64 = 1u64
+    while i < vals.len() {
+        let v = vals[i]
+        let j: u64 = i
+        while j > 0u64 && vals[j - 1u64] > v {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = v
+        i += 1u64
+    }
+}
+
+priv fn dedup_sorted(mut vals: Vec<u64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..vals.len() {
+        if i == 0u64 || vals[i] != vals[i - 1u64] {
+            out.push(vals[i])
+        }
+    }
+    out
+}
+
+priv fn pane_axis_pos(w: Window, pid: u64, horizontal_strips: bool) -> u64 {
+    match find_pane_index(w, pid) {
+        .Some(pi) => {
+            let r = w.panes[pi].tiled_rect
+            if horizontal_strips { r.x } else { r.y }
+        }
+        .None => 0u64,
+    }
+}
+
+priv fn band_sort_members(w: Window, mut ids: Vec<u64>, horizontal_strips: bool) {
+    // Insertion sort by old position along the resize axis (x for horizontal
+    // strips, y for vertical strips), breaking ties by pane id.
+    let i: u64 = 1u64
+    while i < ids.len() {
+        let id = ids[i]
+        let key = pane_axis_pos(w, id, horizontal_strips)
+        let j = i
+        let jj = j
+        while j > 0u64 {
+            let prev = ids[j - 1u64]
+            let pk = pane_axis_pos(w, prev, horizontal_strips)
+            if pk > key || (pk == key && prev > id) {
+                ids[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        ids[jj] = id
+        i += 1u64
+    }
+}
+
+/// Builds perpendicular bands for one axis from the current tiled geometry.
+/// `horizontal_strips` true means bands stacked along y, resized along x.
+priv fn axis_bands(w: Window, horizontal_strips: bool) -> Vec<Band> {
+    let out = Vec.new<Band>()
+    let bounds = Vec.new<u64>()
+    for pi in 0..w.panes.len() {
+        if w.panes[pi].floating { continue }
+        let r = w.panes[pi].tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        let s0 = if horizontal_strips { r.y } else { r.x }
+        let s1 = s0 + (if horizontal_strips { r.height } else { r.width })
+        bounds.push(s0)
+        bounds.push(s1)
+    }
+    sort_bounds(mut bounds)
+    let uniq = dedup_sorted(mut bounds)
+    for bi in 0..uniq.len() {
+        if bi + 1u64 >= uniq.len() { break }
+        let a = uniq[bi]
+        let b = uniq[bi + 1u64]
+        if b <= a { continue }
+        let members = Vec.new<u64>()
+        let any = false
+        let all_span = true
+        for pi in 0..w.panes.len() {
+            if w.panes[pi].floating { continue }
+            let r = w.panes[pi].tiled_rect
+            if r.width == 0u64 || r.height == 0u64 { continue }
+            let s0 = if horizontal_strips { r.y } else { r.x }
+            let s1 = s0 + (if horizontal_strips { r.height } else { r.width })
+            if s0 < b && s1 > a {
+                any = true
+                members.push(w.panes[pi].id)
+                if !(s0 < a && s1 > b) {
+                    all_span = false
+                }
+            }
+        }
+        // Empty gap rows/columns and rows covered only by a pane that spans
+        // across junctions are not independent layout bands.
+        if any && !all_span {
+            band_sort_members(w, mut members, horizontal_strips)
+            out.push(Band { a, b, panes: members })
+        }
+    }
+    out
+}
+
+priv fn weight_of(w: Window, pid: u64, horizontal: bool) -> u64 {
+    match find_pane_index(w, pid) {
+        .Some(pi) => {
+            let wv = if horizontal { w.panes[pi].x_weight } else { w.panes[pi].y_weight }
+            if wv < 1u64 { 1u64 } else { wv }
+        }
+        .None => 1u64,
+    }
+}
+
+/// Proportional integer allocation with a hard minimum and largest-remainder
+/// distribution so band totals always equal `total` exactly.
+priv fn allocate_proportional(w: Window, ids: Vec<u64>, total: u64, min_cells: u64, horizontal: bool, mut out: Vec<Measure>) {
+    let n = ids.len()
+    if n == 0u64 { return }
+    let floor_total = min_cells * n
+    if total < floor_total {
+        // Degenerate tiny band: split cells evenly, never zero unless there
+        // are literally fewer cells than panes.
+        let base = total / n
+        let extra = total % n
+        for i in 0..n {
+            let v = base + (if i < extra { 1u64 } else { 0u64 })
+            put_measure(mut out, ids[i], v)
+        }
+        return
+    }
+    let sum_w = 0u64
+    for id in ids { sum_w += weight_of(w, id, horizontal) }
+    if sum_w == 0u64 { return }
+    let raw = Vec.new<Measure>()
+    for i in 0..n {
+        let id = ids[i]
+        let wv = weight_of(w, id, horizontal)
+        let share = (total * wv) / sum_w
+        let share = if share < min_cells { min_cells } else { share }
+        raw.push(Measure { id, value: share })
+    }
+    let sum = 0u64
+    for m in raw { sum += m.value }
+    if sum < total {
+        let diff = total - sum
+        let bump_count = if diff > n { n } else { diff }
+        let used = Vec.new<u64>()
+        let k: u64 = 0u64
+        while k < bump_count {
+            let best_idx: u64 = 999999u64
+            let best_rem: u64 = 0u64
+            let best_id: u64 = 0u64
+            for i in 0..n {
+                if used.contains(i) { continue }
+                let id = raw[i].id
+                let wv = weight_of(w, id, horizontal)
+                let rem = (total * wv) % sum_w
+                if best_idx == 999999u64 || rem > best_rem || (rem == best_rem && id < best_id) {
+                    best_idx = i
+                    best_rem = rem
+                    best_id = id
+                }
+            }
+            if best_idx == 999999u64 { break }
+            raw[best_idx].value += 1u64
+            used.push(best_idx)
+            k += 1u64
+        }
+        // If min-clamps made the leftover larger than one per pane, cycle
+        // through panes deterministically until the total is exact.
+        let pass: u64 = 0u64
+        while sum_measures(raw) < total && pass < total + n {
+            for i in 0..n {
+                if sum_measures(raw) >= total { break }
+                raw[i].value += 1u64
+            }
+            pass += 1u64
+        }
+    } else if sum > total {
+        let taken: u64 = 0u64
+        let guard: u64 = 0u64
+        while sum_measures(raw) > total && guard < total * n + 100u64 {
+            for i in 0..n {
+                if sum_measures(raw) <= total { break }
+                if raw[i].value > min_cells {
+                    raw[i].value -= 1u64
+                }
+            }
+            guard += 1u64
+        }
+        let _ = taken
+    }
+    for m in raw {
+        put_measure(mut out, m.id, m.value)
+    }
+}
+
+priv fn sum_measures(measures: Vec<Measure>) -> u64 {
+    let total = 0u64
+    for m in measures { total += m.value }
+    total
+}
+
+priv fn solve_axis(mut w: Window, horizontal: bool) {
+    let bands = axis_bands(w, horizontal)
+    let nb = bands.len()
+    if nb == 0u64 { return }
+    let area = w.area
+    let extent = if horizontal { area.width } else { area.height }
+    let min_cells = if horizontal { TILE_MIN_COLS } else { TILE_MIN_ROWS }
+    // Count band membership to identify panes spanning several bands.
+    let membership = Vec.new<Measure>()
+    for bi in 0..nb {
+        let band = bands[bi]
+        for pi in 0..band.panes.len() {
+            let id = band.panes[pi]
+            let cur = find_measure(membership, id) ?? 0u64
+            put_measure(mut membership, id, cur + 1u64)
+        }
+    }
+    // Consensus measure for shared panes (first proportional pass).
+    let shared = Vec.new<u64>()
+    for m in membership {
+        if m.value > 1u64 { shared.push(m.id) }
+    }
+    let fixed = Vec.new<Measure>()
+    for sid in shared {
+        let sum_w_total = 0u64
+        let count: u64 = 0u64
+        for bi in 0..nb {
+            let band = bands[bi]
+            let has = false
+            let sum_w = 0u64
+            for pid in band.panes {
+                if pid == sid { has = true }
+                sum_w += weight_of(w, pid, horizontal)
+            }
+            if has {
+                let gaps = if band.panes.len() > 0u64 { band.panes.len() - 1u64 } else { 0u64 }
+                let usable = if extent > gaps { extent - gaps } else { 0u64 }
+                let wv = weight_of(w, sid, horizontal)
+                let desired = if sum_w > 0u64 { (usable * wv + sum_w / 2u64) / sum_w } else { 0u64 }
+                sum_w_total += desired
+                count += 1u64
+            }
+        }
+        let avg = if count > 0u64 { sum_w_total / count } else { 0u64 }
+        let avg = if avg < min_cells { min_cells } else { avg }
+        fixed.push(Measure { id: sid, value: avg })
+    }
+    let measures = Vec.new<Measure>()
+    for sid in shared {
+        let fv = find_measure(fixed, sid) ?? min_cells
+        put_measure(mut measures, sid, fv)
+    }
+    for bi in 0..nb {
+        let band = bands[bi]
+        let count = band.panes.len()
+        if count == 0u64 { continue }
+        let gaps = count - 1u64
+        let usable = if extent > gaps { extent - gaps } else { 0u64 }
+        let local_ids = Vec.new<u64>()
+        let fixed_sum = 0u64
+        let fixed_count: u64 = 0u64
+        for pid in band.panes {
+            let mult = find_measure(membership, pid) ?? 1u64
+            if mult > 1u64 {
+                let fv = find_measure(measures, pid) ?? min_cells
+                fixed_sum += fv
+                fixed_count += 1u64
+            } else {
+                local_ids.push(pid)
+            }
+        }
+        if fixed_count == 0u64 {
+            allocate_proportional(w, band.panes, usable, min_cells, horizontal, mut measures)
+        } else if local_ids.len() == 0u64 {
+            // All panes here are spanning panes with consensus measures. If
+            // rounding left a cell over, absorb it into the largest pane.
+            if fixed_sum < usable {
+                let pid0 = band.panes[0u64]
+                let cur = find_measure(measures, pid0) ?? min_cells
+                put_measure(mut measures, pid0, cur + (usable - fixed_sum))
+            }
+        } else {
+            let min_local = min_cells * local_ids.len()
+            let mut_fixed_sum = fixed_sum
+            if usable < mut_fixed_sum + min_local {
+                // Degenerate squeeze: allocate the whole band proportionally
+                // instead of leaving a negative remainder.
+                allocate_proportional(w, band.panes, usable, min_cells, horizontal, mut measures)
+            } else {
+                let remaining = usable - mut_fixed_sum
+                allocate_proportional(w, local_ids, remaining, min_cells, horizontal, mut measures)
+            }
+        }
+    }
+    // Assign positions within each band using the solved widths/heights.
+    for bi in 0..nb {
+        let band = bands[bi]
+        let band_origin = if horizontal { area.x } else { area.y }
+        let band_limit = if horizontal { band.b } else { band.a }
+        let _ = band_limit
+        let cursor = band_origin
+        for pid in band.panes {
+            let pidx = find_pane_index(w, pid) ?? 999999u64
+            if pidx >= w.panes.len() { continue }
+            let size = find_measure(measures, pid) ?? min_cells
+            let old = w.panes[pidx].tiled_rect
+            if horizontal {
+                let nr = Rect { x: cursor, y: old.y, width: size, height: old.height }
+                // Preserve the pane's perpendicular span; it is solved on the
+                // other axis. Use the band's span for perp geometry.
+                let band_r = Rect { x: cursor, y: band.a, width: size, height: band.b - band.a }
+                let _ = nr
+                w.panes[pidx].tiled_rect = band_r
+            } else {
+                let nr = Rect { x: old.x, y: cursor, width: old.width, height: size }
+                let _ = nr
+                let band_r = Rect { x: band.a, y: cursor, width: band.b - band.a, height: size }
+                w.panes[pidx].tiled_rect = band_r
+            }
+            cursor += size + 1u64
+        }
+    }
+    // A pane spanning several bands was assigned its perpendicular span from
+    // whichever band ran last; restore its perpendicular extent to the union
+    // of all bands it belongs to so its rectangle stays rectangular.
+    for pi in 0..w.panes.len() {
+        if w.panes[pi].floating { continue }
+        let pid = w.panes[pi].id
+        let intersected = false
+        let pmin = std.u64.MAX
+        let pmax: u64 = 0u64
+        for bi in 0..nb {
+            let band = bands[bi]
+            if band.panes.contains(pid) {
+                // Band bounds are along the perpendicular axis.
+                if !intersected || band.a < pmin {
+                    pmin = band.a
+                }
+                intersected = true
+                if band.b > pmax { pmax = band.b }
+            }
+        }
+        if intersected && pmax > pmin {
+            let old = w.panes[pi].tiled_rect
+            if horizontal {
+                w.panes[pi].tiled_rect = Rect { x: old.x, y: pmin, width: old.width, height: pmax - pmin }
+            } else {
+                w.panes[pi].tiled_rect = Rect { x: pmin, y: old.y, width: pmax - pmin, height: old.height }
+            }
+        }
+    }
+}
+
+/// Recomputes normalized layout weights from the current tiled rectangles.
+priv fn recompute_weights(mut w: Window) {
+    let xb = axis_bands(w, true)
+    for pi in 0..w.panes.len() {
+        if w.panes[pi].floating { continue }
+        w.panes[pi].x_weight = 1u64
+        w.panes[pi].y_weight = 1u64
+    }
+    for bi in 0..xb.len() {
+        let band = xb[bi]
+        let n = band.panes.len()
+        if n == 0u64 { continue }
+        let gaps = n - 1u64
+        let usable = if w.area.width > gaps { w.area.width - gaps } else { 1u64 }
+        let usable = if usable == 0u64 { 1u64 } else { usable }
+        for pid in band.panes {
+            if find_pane_index(w, pid) is .Some(pi) {
+                let width = w.panes[pi].tiled_rect.width
+                let wv = (width * 10000u64) / usable
+                if wv > w.panes[pi].x_weight { w.panes[pi].x_weight = wv }
+            }
+        }
+    }
+    let yb = axis_bands(w, false)
+    for bi in 0..yb.len() {
+        let band = yb[bi]
+        let n = band.panes.len()
+        if n == 0u64 { continue }
+        let gaps = n - 1u64
+        let usable = if w.area.height > gaps { w.area.height - gaps } else { 1u64 }
+        let usable = if usable == 0u64 { 1u64 } else { usable }
+        for pid in band.panes {
+            if find_pane_index(w, pid) is .Some(pi) {
+                let height = w.panes[pi].tiled_rect.height
+                let wv = (height * 10000u64) / usable
+                if wv > w.panes[pi].y_weight { w.panes[pi].y_weight = wv }
+            }
+        }
+    }
+}
+
 pub fn Window.create(id: u64, name: str, move pane: Pane, area: Rect) -> Window {
     let panes = Vec.new<Pane>()
     let cells = Vec.new<LayoutCell>()
@@ -483,16 +931,18 @@ pub fn Window.create(id: u64, name: str, move pane: Pane, area: Rect) -> Window 
     let modal: u64 = 0
     let next_cell: u64 = 1
     let pane_id = pane.id
-    if pane.floating {
+    let placed_pane = if pane.floating {
         if pane.modal {
             modal = pane.id
         }
+        pane
     } else {
         cells.push(LayoutCell { id: 1, kind: .Pane { pane: pane.id }, parent: 0, rect: area })
         root = 1
         next_cell = 2
+        Pane { tiled_rect: area, x_weight: 10000u64, y_weight: 10000u64, ..pane }
     }
-    panes.push(move pane)
+    panes.push(move placed_pane)
     Window {
         id,
         name: name.clone(),
@@ -535,11 +985,57 @@ pub fn Window.floating_count(w: Window) -> u64 {
     count
 }
 
+/// Rebuilds tiled geometry from the structural split tree and its ratios.
+/// Used after structural changes (close, float/tile) where the tree defines
+/// which sibling/subtree absorbs freed space.
+priv fn relayout_from_tree(mut w: Window) {
+    let root = w.root
+    if root != 0u64 {
+        let area = w.area
+        relayout_cells(mut w.cells, root, area)
+        for pi in 0..w.panes.len() {
+            if w.panes[pi].floating { continue }
+            if find_leaf(w.cells, w.panes[pi].id) is .Some(li) {
+                w.panes[pi].tiled_rect = w.cells[li].rect
+            }
+        }
+    }
+    recompute_weights(mut w)
+}
+
 pub fn Window.relayout(mut w: Window, area: Rect) {
     w.area = area
-    let root = w.root
-    if root != 0 {
-        relayout_cells(mut w.cells, root, area)
+    if w.tiled_count() > 0u64 {
+        // Newly constructed layout windows carry a split tree but no pane
+        // rects yet: initialize geometry from the tree ratios first.
+        let has_geometry = for i in 0..w.panes.len() {
+            let p = w.panes[i]
+            if !p.floating && p.tiled_rect.width > 0u64 && p.tiled_rect.height > 0u64 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_geometry && w.root != 0u64 {
+            let root = w.root
+            relayout_cells(mut w.cells, root, area)
+            for i in 0..w.panes.len() {
+                let p = w.panes[i]
+                if p.floating { continue }
+                if find_leaf(w.cells, p.id) is .Some(leaf) {
+                    w.panes[i].tiled_rect = w.cells[leaf].rect
+                }
+            }
+            recompute_weights(mut w)
+        } else {
+            // Keep the topology captured by the current rects and re-solve both
+            // axes from the stored weights. This handles arbitrary T-junctions
+            // and independent grid rows/columns without resetting them to a
+            // guillotine split tree.
+            solve_axis(mut w, true)
+            solve_axis(mut w, false)
+            recompute_weights(mut w)
+        }
     }
     // Floats live in window coordinates and must follow terminal resizes:
     // keep each card inside the new area with its title bar reachable.
@@ -559,14 +1055,10 @@ pub fn Window.pane_rect(w: Window, pane_id: u64) -> Rect fails { Error } {
     if floating {
         return w.panes[idx].float_rect
     }
-    let leaf = match find_leaf(w.cells, pane_id) {
-        .Some(i) => i,
-        .None => fail .CellNotFound,
-    }
     if w.zoomed && w.active_pane == pane_id {
         w.area
     } else {
-        w.cells[leaf].rect
+        w.panes[idx].tiled_rect
     }
 }
 
@@ -577,14 +1069,15 @@ pub fn Window.split_pane(mut w: Window, target_pane: u64, move new_pane: Pane, a
     if has_pane(w, new_pane.id) {
         fail .DuplicatePane
     }
-    if !has_pane(w, target_pane) {
-        fail .PaneNotFound
+    let target_idx = match find_pane_index(w, target_pane) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
     }
     let leaf_idx = match find_leaf(w.cells, target_pane) {
         .Some(i) => i,
         .None => fail .TargetNotTiled,
     }
-    let target_rect = w.cells[leaf_idx].rect
+    let target_rect = w.panes[target_idx].tiled_rect
     let min_need = tile_min_for(axis) * 2u64 + 1u64
     let avail_extent = match axis {
         Axis.Columns => target_rect.width,
@@ -593,19 +1086,54 @@ pub fn Window.split_pane(mut w: Window, target_pane: u64, move new_pane: Pane, a
     if avail_extent < min_need {
         fail .NoSpace
     }
+    let min_first = tile_min_for(axis)
+    let (r1, r2) = split_rect_min(target_rect, axis, ratio_bp, min_first, min_first)
+    let gap = match axis {
+        Axis.Columns => if target_rect.width >= 3u64 { 1u64 } else { 0u64 },
+        Axis.Rows => if target_rect.height >= 3u64 { 1u64 } else { 0u64 },
+    }
+    let usable = if avail_extent > gap { avail_extent - gap } else { 1u64 }
+    let first_ext = match axis {
+        Axis.Columns => r1.width,
+        Axis.Rows => r1.height,
+    }
+    let eff_bp0 = if usable > 0u64 { (first_ext * 10000u64) / usable } else { 5000u64 }
+    let eff_bp = if eff_bp0 < 1u64 { 1u64 } else if eff_bp0 > 9999u64 { 9999u64 } else { eff_bp0 }
+    let old_x = w.panes[target_idx].x_weight
+    let old_y = w.panes[target_idx].y_weight
     let new_id = new_pane.id
+    let new_x = if axis == Axis.Columns {
+        let first_w = (old_x * eff_bp) / 10000u64
+        let first_w = if first_w < 1u64 { 1u64 } else { first_w }
+        let second_w = if old_x > first_w { old_x - first_w } else { 1u64 }
+        w.panes[target_idx].x_weight = first_w
+        second_w
+    } else {
+        old_x
+    }
+    let new_y = if axis == Axis.Rows {
+        let first_h = (old_y * eff_bp) / 10000u64
+        let first_h = if first_h < 1u64 { 1u64 } else { first_h }
+        let second_h = if old_y > first_h { old_y - first_h } else { 1u64 }
+        w.panes[target_idx].y_weight = first_h
+        second_h
+    } else {
+        old_y
+    }
+    w.panes[target_idx].tiled_rect = r1
+    let placed_new = Pane { tiled_rect: r2, x_weight: new_x, y_weight: new_y, ..new_pane }
     let parent_id = w.cells[leaf_idx].id
     let first_cell_id = w.next_cell_id
     let second_cell_id = first_cell_id + 1
     w.cells[leaf_idx].kind = .Split { axis, ratio_bp, first: first_cell_id, second: second_cell_id }
-    w.cells.push(LayoutCell { id: first_cell_id, kind: .Pane { pane: target_pane }, parent: parent_id, rect: Rect.empty() })
-    w.cells.push(LayoutCell { id: second_cell_id, kind: .Pane { pane: new_id }, parent: parent_id, rect: Rect.empty() })
+    w.cells[leaf_idx].rect = target_rect
+    w.cells.push(LayoutCell { id: first_cell_id, kind: .Pane { pane: target_pane }, parent: parent_id, rect: r1 })
+    w.cells.push(LayoutCell { id: second_cell_id, kind: .Pane { pane: new_id }, parent: parent_id, rect: r2 })
     w.next_cell_id += 2
-    w.panes.push(move new_pane)
+    w.panes.push(move placed_new)
     w.active_pane = new_id
     w.zoomed = false
-    let area = w.area
-    w.relayout(area)
+    recompute_weights(mut w)
     new_id
 }
 
@@ -615,8 +1143,7 @@ priv fn add_tiled_leaf(mut w: Window, pane_id: u64) -> u64 {
     if w.root == 0 {
         w.cells.push(LayoutCell { id: cell_id, kind: .Pane { pane: pane_id }, parent: 0, rect: Rect.empty() })
         w.root = cell_id
-        let area = w.area
-        w.relayout(area)
+        relayout_from_tree(mut w)
         return cell_id
     }
     let target: u64 = 0
@@ -641,8 +1168,7 @@ priv fn add_tiled_leaf(mut w: Window, pane_id: u64) -> u64 {
     w.cells[leaf_idx].kind = .Split { axis: Axis.Columns, ratio_bp: 5000, first, second }
     w.cells.push(LayoutCell { id: first, kind: .Pane { pane: target }, parent: parent_id, rect: Rect.empty() })
     w.cells.push(LayoutCell { id: second, kind: .Pane { pane: pane_id }, parent: parent_id, rect: Rect.empty() })
-    let area = w.area
-    w.relayout(area)
+    relayout_from_tree(mut w)
     second
 }
 
@@ -822,8 +1348,7 @@ pub fn Window.remove_pane(mut w: Window, pane_id: u64) -> u64 fails { Error } {
         }
         w.zoomed = false
     }
-    let area = w.area
-    w.relayout(area)
+    relayout_from_tree(mut w)
     w.active_pane
 }
 
@@ -1083,7 +1608,7 @@ priv fn restore_tiled_leaf(mut w: Window, pane_id: u64) -> bool {
     if sibling != 0u64 && has_pane(w, sibling) {
         let sib_idx = find_pane_index(w, sibling) ?? 0u64
         if !w.panes[sib_idx].floating && find_leaf(w.cells, sibling) is .Some(sib_leaf) {
-            let rect = w.cells[sib_leaf].rect
+            let rect = w.panes[sib_idx].tiled_rect
             let need = tile_min_for(axis) * 2u64 + 1u64
             let extent = match axis {
                 Axis.Columns => rect.width,
@@ -1115,31 +1640,12 @@ priv fn restore_tiled_leaf(mut w: Window, pane_id: u64) -> bool {
                 w.panes[idx].z_index = 0
                 w.active_pane = pane_id
                 w.zoomed = false
-                let area = w.area
-                w.relayout(area)
+                relayout_from_tree(mut w)
                 return true
             }
         }
     }
     // Fallback for layout-created floats or when the old sibling vanished.
-    if w.root == 0u64 {
-        let leaf = w.next_cell_id
-        w.next_cell_id += 1u64
-        w.cells.push(LayoutCell { id: leaf, kind: .Pane { pane: pane_id }, parent: 0u64, rect: Rect.empty() })
-        w.root = leaf
-        w.panes[idx].floating = false
-        w.panes[idx].hidden = false
-        w.panes[idx].modal = false
-        w.panes[idx].pinned = false
-        w.panes[idx].float_rect = Rect.empty()
-        w.panes[idx].z_index = 0
-        w.active_pane = pane_id
-        w.zoomed = false
-        let area = w.area
-        w.relayout(area)
-        return true
-    }
-    let _ = add_tiled_leaf(mut w, pane_id)
     w.panes[idx].floating = false
     w.panes[idx].hidden = false
     w.panes[idx].modal = false
@@ -1148,8 +1654,16 @@ priv fn restore_tiled_leaf(mut w: Window, pane_id: u64) -> bool {
     w.panes[idx].z_index = 0
     w.active_pane = pane_id
     w.zoomed = false
-    let area = w.area
-    w.relayout(area)
+    if w.root == 0u64 {
+        let leaf = w.next_cell_id
+        w.next_cell_id += 1u64
+        w.cells.push(LayoutCell { id: leaf, kind: .Pane { pane: pane_id }, parent: 0u64, rect: Rect.empty() })
+        w.root = leaf
+        relayout_from_tree(mut w)
+        return true
+    }
+    let _ = add_tiled_leaf(mut w, pane_id)
+    relayout_from_tree(mut w)
     true
 }
 
@@ -1186,8 +1700,7 @@ pub fn Window.toggle_float(mut w: Window, pane_id: u64) -> u64 fails { Error } {
         w.panes[idx].z_index = max_z + 1
         w.active_pane = pane_id
         w.zoomed = false
-        let area = w.area
-        w.relayout(area)
+        relayout_from_tree(mut w)
     }
     pane_id
 }
@@ -1268,6 +1781,219 @@ pub fn Window.raise_float(mut w: Window, pane_id: u64) -> u64 fails { Error } {
 /// Resizes the active pane. Tiled panes adjust the nearest enclosing split
 /// on the requested axis by `step` percent; floating panes change size in
 /// cells, staying inside the window area.
+priv fn opposite_dir(dir: Direction) -> Direction {
+    match dir {
+        Direction.Left => Direction.Right,
+        Direction.Right => Direction.Left,
+        Direction.Up => Direction.Down,
+        Direction.Down => Direction.Up,
+    }
+}
+
+priv fn edge_touches(end_a: u64, start_b: u64) -> bool {
+    start_b == end_a || start_b == end_a + 1u64
+}
+
+priv fn direct_neighbors(w: Window, active_id: u64, dir: Direction) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let ai = match find_pane_index(w, active_id) {
+        .Some(i) => i,
+        .None => return out,
+    }
+    let a = w.panes[ai].tiled_rect
+    for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating || p.id == active_id { continue }
+        let r = p.tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        match dir {
+            Direction.Left => {
+                if edge_touches(r.x + r.width, a.x) && r.y < a.y + a.height && r.y + r.height > a.y {
+                    out.push(p.id)
+                }
+            },
+            Direction.Right => {
+                if edge_touches(a.x + a.width, r.x) && r.y < a.y + a.height && r.y + r.height > a.y {
+                    out.push(p.id)
+                }
+            },
+            Direction.Up => {
+                if edge_touches(r.y + r.height, a.y) && r.x < a.x + a.width && r.x + r.width > a.x {
+                    out.push(p.id)
+                }
+            },
+            Direction.Down => {
+                if edge_touches(a.y + a.height, r.y) && r.x < a.x + a.width && r.x + r.width > a.x {
+                    out.push(p.id)
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Computes the contiguous boundary segment and the panes on the active side
+/// that share the moving edge, mirroring Zellij's aligned/contiguous border
+/// clipping: panes in another grid row/column are outside the segment.
+priv fn boundary_groups(w: Window, active_id: u64, dir: Direction, neighbors: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let ai = match find_pane_index(w, active_id) {
+        .Some(i) => i,
+        .None => return (Vec.new<u64>(), Vec.new<u64>()),
+    }
+    let a = w.panes[ai].tiled_rect
+    let horizontal = dir == Direction.Left || dir == Direction.Right
+    let mut_lo = if horizontal { a.y } else { a.x }
+    let mut_hi = if horizontal { a.y + a.height } else { a.x + a.width }
+    for nid in neighbors {
+        if find_pane_index(w, nid) is .Some(ni) {
+            let r = w.panes[ni].tiled_rect
+            let nlo = if horizontal { r.y } else { r.x }
+            let nhi = nlo + (if horizontal { r.height } else { r.width })
+            if nlo < mut_lo { mut_lo = nlo }
+            if nhi > mut_hi { mut_hi = nhi }
+        }
+    }
+    let edge = match dir {
+        Direction.Left => a.x,
+        Direction.Right => a.x + a.width,
+        Direction.Up => a.y,
+        Direction.Down => a.y + a.height,
+    }
+    let active_side = Vec.new<u64>()
+    for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating { continue }
+        let r = p.tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        let same_edge = match dir {
+            Direction.Left => r.x == edge,
+            Direction.Right => r.x + r.width == edge,
+            Direction.Up => r.y == edge,
+            Direction.Down => r.y + r.height == edge,
+        }
+        let lo = if horizontal { r.y } else { r.x }
+        let hi = lo + (if horizontal { r.height } else { r.width })
+        if same_edge && lo >= mut_lo && hi <= mut_hi {
+            active_side.push(p.id)
+        }
+    }
+    let kept = Vec.new<u64>()
+    for nid in neighbors {
+        if find_pane_index(w, nid) is .Some(ni) {
+            let r = w.panes[ni].tiled_rect
+            let lo = if horizontal { r.y } else { r.x }
+            let hi = lo + (if horizontal { r.height } else { r.width })
+            if lo < mut_hi && hi > mut_lo {
+                kept.push(nid)
+            }
+        }
+    }
+    (active_side, kept)
+}
+
+priv fn apply_edge_resize(mut w: Window, dir: Direction, increase: bool, delta: u64, active_side: Vec<u64>, neighbors: Vec<u64>) -> bool {
+    if active_side.len() == 0u64 || neighbors.len() == 0u64 {
+        return false
+    }
+    let horizontal = dir == Direction.Left || dir == Direction.Right
+    let min_cells = if horizontal { TILE_MIN_COLS } else { TILE_MIN_ROWS }
+    // Validate every shrinking pane before mutating anything so a blocked
+    // resize is a clean no-op (never a partial opposite-direction jump).
+    let shrink_ids = if increase { neighbors.clone() } else { active_side.clone() }
+    for pid in shrink_ids {
+        if find_pane_index(w, pid) is .Some(pi) {
+            let r = w.panes[pi].tiled_rect
+            let size = if horizontal { r.width } else { r.height }
+            if size < min_cells + delta {
+                return false
+            }
+        }
+    }
+    for pid in active_side {
+        if find_pane_index(w, pid) is .Some(pi) {
+            let r = w.panes[pi].tiled_rect
+            let nr = match dir {
+                Direction.Left => if increase {
+                    Rect { x: r.x - delta, y: r.y, width: r.width + delta, height: r.height }
+                } else {
+                    Rect { x: r.x + delta, y: r.y, width: r.width - delta, height: r.height }
+                },
+                Direction.Right => if increase {
+                    Rect { x: r.x, y: r.y, width: r.width + delta, height: r.height }
+                } else {
+                    Rect { x: r.x, y: r.y, width: r.width - delta, height: r.height }
+                },
+                Direction.Up => if increase {
+                    Rect { x: r.x, y: r.y - delta, width: r.width, height: r.height + delta }
+                } else {
+                    Rect { x: r.x, y: r.y + delta, width: r.width, height: r.height - delta }
+                },
+                Direction.Down => if increase {
+                    Rect { x: r.x, y: r.y, width: r.width, height: r.height + delta }
+                } else {
+                    Rect { x: r.x, y: r.y, width: r.width, height: r.height - delta }
+                },
+            }
+            w.panes[pi].tiled_rect = nr
+        }
+    }
+    for pid in neighbors {
+        if find_pane_index(w, pid) is .Some(pi) {
+            let r = w.panes[pi].tiled_rect
+            let nr = match dir {
+                Direction.Left => if increase {
+                    Rect { x: r.x, y: r.y, width: r.width - delta, height: r.height }
+                } else {
+                    Rect { x: r.x, y: r.y, width: r.width + delta, height: r.height }
+                },
+                Direction.Right => if increase {
+                    Rect { x: r.x + delta, y: r.y, width: r.width - delta, height: r.height }
+                } else {
+                    Rect { x: r.x - delta, y: r.y, width: r.width + delta, height: r.height }
+                },
+                Direction.Up => if increase {
+                    Rect { x: r.x, y: r.y, width: r.width, height: r.height - delta }
+                } else {
+                    Rect { x: r.x, y: r.y, width: r.width, height: r.height + delta }
+                },
+                Direction.Down => if increase {
+                    Rect { x: r.x, y: r.y + delta, width: r.width, height: r.height - delta }
+                } else {
+                    Rect { x: r.x, y: r.y - delta, width: r.width, height: r.height + delta }
+                },
+            }
+            w.panes[pi].tiled_rect = nr
+        }
+    }
+    recompute_weights(mut w)
+    true
+}
+
+priv fn resize_tiled_edge(mut w: Window, active_id: u64, dir: Direction, increase: bool, step: u64, allow_invert: bool) -> bool {
+    let extent = match dir {
+        Direction.Left | Direction.Right => w.area.width,
+        Direction.Up | Direction.Down => w.area.height,
+    }
+    let st = if step < 1u64 { 1u64 } else if step > 50u64 { 50u64 } else { step }
+    let delta0 = (extent * st) / 100u64
+    let delta = if delta0 < 1u64 { 1u64 } else { delta0 }
+    let neighbors = direct_neighbors(w, active_id, dir)
+    if neighbors.len() == 0u64 {
+        if increase && allow_invert {
+            let inv = opposite_dir(dir)
+            let n2 = direct_neighbors(w, active_id, inv)
+            if n2.len() == 0u64 {
+                return false
+            }
+            let groups = boundary_groups(w, active_id, inv, n2)
+            return apply_edge_resize(mut w, inv, false, delta, groups.0, groups.1)
+        }
+        return false
+    }
+    let groups = boundary_groups(w, active_id, dir, neighbors)
+    apply_edge_resize(mut w, dir, increase, delta, groups.0, groups.1)
+}
+
 pub fn Window.resize_active(mut w: Window, dir: Direction, step: u64) -> bool {
     let idx = match find_pane_index(w, w.active_pane) {
         .Some(i) => i,
@@ -1347,83 +2073,13 @@ pub fn Window.resize_active(mut w: Window, dir: Direction, step: u64) -> bool {
         w.panes[idx].float_rect = nr
         return changed
     }
-    let leaf = match find_leaf(w.cells, w.active_pane) {
-        .Some(i) => i,
-        .None => return false,
-    }
-    let delta_bp = if step < 1 { 100 } else if step > 50 { 5000 } else { step * 100 }
-    let mut_child = w.cells[leaf].id
-    let mut_parent = w.cells[leaf].parent
-    let any_split: u64 = 0u64
-    let facing_split: u64 = 0u64
-    // Walk up from the active leaf to select the nearest ancestor split on
-    // the requested axis whose boundary actually faces `dir` (active in the
-    // second child for Left/Up, first child for Right/Down). This is Zellij's
-    // adjacent-boundary rule: in a 3-column layout, Left on the middle pane
-    // must move its left boundary, not its right boundary. When no boundary
-    // faces that side (the pane is at the viewport edge), fall back to the
-    // nearest axis split and invert, matching Zellij's boundary invert.
-    while mut_parent != 0u64 {
-        let ci = match cell_index(w.cells, mut_parent) {
-            .Some(i) => i,
-            .None => break,
-        };
-        let parent = w.cells[ci].parent
-        match w.cells[ci].kind {
-            CellKind.Split { axis, first, second: _second } => {
-                let matches = match dir {
-                    Direction.Left | Direction.Right => axis == Axis.Columns,
-                    Direction.Up | Direction.Down => axis == Axis.Rows,
-                };
-                if matches {
-                    if any_split == 0u64 {
-                        any_split = mut_parent
-                    }
-                    let in_second = mut_child != first
-                    let wants_second = dir == Direction.Left || dir == Direction.Up
-                    if (wants_second && in_second) || (!wants_second && !in_second) {
-                        facing_split = mut_parent
-                        break
-                    }
-                }
-            }
-            _ => {}
-        }
-        mut_child = mut_parent
-        mut_parent = parent
-    }
-    let target_split = if facing_split != 0u64 { facing_split } else { any_split }
-    if target_split == 0u64 {
-        return false
-    }
-    let ti = match cell_index(w.cells, target_split) {
-        .Some(i) => i,
-        .None => return false,
-    }
-    let changed = false
-    match w.cells[ti].kind {
-        CellKind.Split { axis: _axis, ratio_bp, first: _first, second: _second } => {
-            let dec = dir == Direction.Left || dir == Direction.Up
-            let raw = if dec {
-                if ratio_bp > delta_bp { ratio_bp - delta_bp } else { 100u64 }
-            } else {
-                ratio_bp + delta_bp
-            }
-            if set_split_ratio(mut w.cells, target_split, raw) {
-                changed = true
-            }
-        }
-        _ => {}
-    }
-    // set_split_ratio already relayouted only this split's subtree. Avoid
-    // recomputing unrelated layout regions on every resize keypress.
-    changed
+    resize_tiled_edge(mut w, w.active_pane, dir, true, step, true)
 }
 
 /// Resizes the active pane simultaneously across every border that touches
 /// it (Zellij's undirected "Resize Increase/Decrease"). Floating panes grow
-/// or shrink around their center; tiled panes adjust every ancestor split
-/// along the path so the active leaf expands or contracts on all sides.
+/// or shrink around their center; tiled panes resize every touching boundary
+/// segment independently so unrelated grid cells stay unchanged.
 pub fn Window.resize_active_uniform(mut w: Window, increase: bool, step: u64) -> bool {
     let idx = match find_pane_index(w, w.active_pane) {
         .Some(i) => i,
@@ -1460,43 +2116,13 @@ pub fn Window.resize_active_uniform(mut w: Window, increase: bool, step: u64) ->
         w.panes[idx].float_rect = nr
         return changed
     }
-    let leaf = match find_leaf(w.cells, w.active_pane) {
-        .Some(i) => i,
-        .None => return false,
-    }
-    let mut_child = w.cells[leaf].id
-    let mut_parent = w.cells[leaf].parent
+    let _ = delta_bp
+    let active = w.active_pane
     let changed = false
-    while mut_parent != 0u64 {
-        let ci = match cell_index(w.cells, mut_parent) {
-            .Some(i) => i,
-            .None => break,
-        }
-        let parent = w.cells[ci].parent
-        match w.cells[ci].kind {
-            CellKind.Split { axis: _axis, ratio_bp, first, second } => {
-                let _ = second
-                // Growing expands the side containing the active pane: the
-                // first child's share rises when active is in first, and falls
-                // when active is in second. Shrinking does the inverse.
-                let active_in_first = mut_child == first
-                let grow_first = if increase { active_in_first } else { !active_in_first }
-                let raw = if grow_first {
-                    ratio_bp + delta_bp
-                } else if ratio_bp > delta_bp {
-                    ratio_bp - delta_bp
-                } else {
-                    100u64
-                }
-                if set_split_ratio(mut w.cells, mut_parent, raw) {
-                    changed = true
-                }
-            },
-            _ => {},
-        }
-        mut_child = mut_parent
-        mut_parent = parent
-    }
+    if resize_tiled_edge(mut w, active, .Left, increase, step, false) { changed = true }
+    if resize_tiled_edge(mut w, active, .Right, increase, step, false) { changed = true }
+    if resize_tiled_edge(mut w, active, .Up, increase, step, false) { changed = true }
+    if resize_tiled_edge(mut w, active, .Down, increase, step, false) { changed = true }
     changed
 }
 
@@ -1547,20 +2173,44 @@ pub fn Window.swap_active_order(mut w: Window, forward: bool) -> u64 {
         pos_i - 1u64
     }
     let target = mut_list[target_i]
+    swap_pane_layout_slots(mut w, a, target)
+    w.active_pane = a
+    a
+}
+
+priv fn swap_pane_layout_slots(mut w: Window, a: u64, b: u64) {
+    let ai = match find_pane_index(w, a) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let bi = match find_pane_index(w, b) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let ar = w.panes[ai].tiled_rect
+    let br = w.panes[bi].tiled_rect
+    let ax = w.panes[ai].x_weight
+    let bx = w.panes[bi].x_weight
+    let ay = w.panes[ai].y_weight
+    let by = w.panes[bi].y_weight
+    w.panes[ai].tiled_rect = br
+    w.panes[bi].tiled_rect = ar
+    w.panes[ai].x_weight = bx
+    w.panes[bi].x_weight = ax
+    w.panes[ai].y_weight = by
+    w.panes[bi].y_weight = ay
     for i in 0..w.cells.len() {
         match w.cells[i].kind {
             CellKind.Pane { pane } => {
                 if pane == a {
-                    w.cells[i].kind = .Pane { pane: target }
-                } else if pane == target {
+                    w.cells[i].kind = .Pane { pane: b }
+                } else if pane == b {
                     w.cells[i].kind = .Pane { pane: a }
                 }
             }
             _ => {},
         }
     }
-    w.active_pane = a
-    a
 }
 
 /// Swaps the active pane with the nearest pane in `dir`, useful for the
@@ -1585,109 +2235,197 @@ pub fn Window.swap_active(mut w: Window, dir: Direction) -> u64 {
     if a_float || b_float {
         return a
     }
-    // Update the leaf cells' pane ids.
-    for i in 0..w.cells.len() {
-        match w.cells[i].kind {
-            CellKind.Pane { pane } => {
-                if pane == a {
-                    w.cells[i].kind = .Pane { pane: target }
-                } else if pane == target {
-                    w.cells[i].kind = .Pane { pane: a }
-                }
-            }
-            _ => {}
-        }
-    }
+    swap_pane_layout_slots(mut w, a, target)
     w.active_pane = a
-    let area = w.area
-    w.relayout(area)
     a
 }
 
-priv fn gap_split_in(cells: Vec<LayoutCell>, cell_id: u64, x: u64, y: u64) -> Option<u64> {
-    if cell_id == 0 {
-        return .None
-    }
-    let idx = match cell_index(cells, cell_id) {
-        .Some(i) => i,
-        .None => return .None,
-    }
-    match cells[idx].kind {
-        CellKind.Split { axis, ratio_bp, first, second } => {
-            let _ = ratio_bp
-            let rect = cells[idx].rect
-            let fi = cell_index(cells, first)
-            let si = cell_index(cells, second)
-            if fi is .None || si is .None {
-                return .None
-            }
-            let f = cells[fi ?? 0u64].rect
-            let s = cells[si ?? 0u64].rect
-            if f.area() > 0 && s.area() > 0 {
-                match axis {
-                    Axis.Columns => {
-                        let gap_x = f.x + f.width
-                        if x == gap_x && s.x > gap_x && y >= rect.y && y < rect.y + rect.height {
-                            return .Some(cell_id)
-                        }
-                    }
-                    Axis.Rows => {
-                        let gap_y = f.y + f.height
-                        if y == gap_y && s.y > gap_y && x >= rect.x && x < rect.x + rect.width {
-                            return .Some(cell_id)
-                        }
-                    }
-                }
-            }
-            if gap_split_in(cells, first, x, y) is .Some(found) {
-                return .Some(found)
-            }
-            return gap_split_in(cells, second, x, y)
-        }
-        _ => .None,
-    }
+priv fn encode_boundary(horizontal_boundary: bool, fixed: u64, lo: u64, hi: u64) -> u64 {
+    let axis_bit = if horizontal_boundary { 1u64 << 48u64 } else { 0u64 }
+    axis_bit | ((hi & 0xFFFFu64) << 32u64) | ((lo & 0xFFFFu64) << 16u64) | (fixed & 0xFFFFu64)
 }
 
-/// Returns the split cell whose divider is at client cell `(x, y)`.
+priv fn find_gap_boundary(w: Window, x: u64, y: u64) -> Option<u64> {
+    // Vertical divider gap cell.
+    let left_exists = for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating { continue }
+        let r = p.tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        if r.x + r.width == x && y >= r.y && y < r.y + r.height { break true }
+    } else { false }
+    let right_exists = for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating { continue }
+        let r = p.tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        if r.x == x + 1u64 && y >= r.y && y < r.y + r.height { break true }
+    } else { false }
+    if left_exists && right_exists {
+        let lo = y
+        let hi = y + 1u64
+        let mut_lo = lo
+        let mut_hi = hi
+        // Expand the segment across all panes touching this vertical gap that
+        // overlap the segment. A tall neighbor expands the boundary to the
+        // full adjoining run while a separate grid row stays untouched.
+        let changed = true
+        let guard: u64 = 0u64
+        while changed && guard < w.panes.len() + 2u64 {
+            changed = false
+            for pi in 0..w.panes.len() {
+                let p = w.panes[pi]
+                if p.floating { continue }
+                let r = p.tiled_rect
+                if r.width == 0u64 || r.height == 0u64 { continue }
+                let touches = r.x + r.width == x || r.x == x + 1u64
+                if !touches { continue }
+                if r.y < mut_hi && r.y + r.height > mut_lo {
+                    if r.y < mut_lo { mut_lo = r.y; changed = true }
+                    if r.y + r.height > mut_hi { mut_hi = r.y + r.height; changed = true }
+                }
+            }
+        }
+        return .Some(encode_boundary(false, x, mut_lo, mut_hi))
+    }
+    // Horizontal divider gap cell.
+    let top_exists = for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating { continue }
+        let r = p.tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        if r.y + r.height == y && x >= r.x && x < r.x + r.width { break true }
+    } else { false }
+    let bottom_exists = for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating { continue }
+        let r = p.tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        if r.y == y + 1u64 && x >= r.x && x < r.x + r.width { break true }
+    } else { false }
+    if top_exists && bottom_exists {
+        let mut_lo = x
+        let mut_hi = x + 1u64
+        let changed = true
+        let guard: u64 = 0u64
+        while changed && guard < w.panes.len() + 2u64 {
+            changed = false
+            for pi in 0..w.panes.len() {
+                let p = w.panes[pi]
+                if p.floating { continue }
+                let r = p.tiled_rect
+                if r.width == 0u64 || r.height == 0u64 { continue }
+                let touches = r.y + r.height == y || r.y == y + 1u64
+                if !touches { continue }
+                if r.x < mut_hi && r.x + r.width > mut_lo {
+                    if r.x < mut_lo { mut_lo = r.x; changed = true }
+                    if r.x + r.width > mut_hi { mut_hi = r.x + r.width; changed = true }
+                }
+            }
+        }
+        return .Some(encode_boundary(true, y, mut_lo, mut_hi))
+    }
+    .None
+}
+
+/// Returns a geometric boundary-segment descriptor for the divider gap at
+/// client cell `(x, y)`. The descriptor is passed back to `resize_split_to`
+/// during mouse dragging.
 pub fn Window.gap_split_at(w: Window, x: u64, y: u64) -> Option<u64> {
-    gap_split_in(w.cells, w.root, x, y)
+    find_gap_boundary(w, x, y)
 }
 
-/// Moves divider `split_cell_id` to pointer position `(x, y)`, updating the
-/// split ratio from the cell geometry.
-pub fn Window.resize_split_to(mut w: Window, split_cell_id: u64, x: u64, y: u64) -> bool {
-    let idx = match cell_index(w.cells, split_cell_id) {
-        .Some(i) => i,
-        .None => return false,
-    }
-    match w.cells[idx].kind {
-        CellKind.Split { axis, ratio_bp, first, second } => {
-            let rect = w.cells[idx].rect
-            let mut_ratio = ratio_bp
-            if axis is Axis.Columns {
-                let gap = if rect.width >= 3 { 1u64 } else { 0u64 }
-                let usable = if rect.width > gap { rect.width - gap } else { 0u64 }
-                if usable < 2 {
-                    return false
-                }
-                let rel = if x > rect.x { x - rect.x } else { 0u64 }
-                let first_w = if rel < 1 { 1 } else if rel > usable - 1 { usable - 1 } else { rel }
-                mut_ratio = (first_w * 10000u64) / usable
-            } else {
-                let gap = if rect.height >= 3 { 1u64 } else { 0u64 }
-                let usable = if rect.height > gap { rect.height - gap } else { 0u64 }
-                if usable < 2 {
-                    return false
-                }
-                let rel = if y > rect.y { y - rect.y } else { 0u64 }
-                let first_h = if rel < 1 { 1 } else if rel > usable - 1 { usable - 1 } else { rel }
-                mut_ratio = (first_h * 10000u64) / usable
+/// Moves the divider segment identified by `boundary_id` so its gap cell sits
+/// at pointer coordinate `(x, y)`. Adjacent panes across that exact segment
+/// grow/shrink while unrelated rows/columns remain untouched.
+pub fn Window.resize_split_to(mut w: Window, boundary_id: u64, x: u64, y: u64) -> bool {
+    let res = w.resize_split_to_rebased(boundary_id, x, y)
+    res.0
+}
+
+/// Same as `resize_split_to`, also returning the descriptor rebased to the
+/// moved gap so repeated mouse motion events keep tracking the same segment.
+pub fn Window.resize_split_to_rebased(mut w: Window, boundary_id: u64, x: u64, y: u64) -> (bool, u64) {
+    if boundary_id == 0u64 { return (false, 0u64) }
+    let horizontal_boundary = ((boundary_id >> 48u64) & 1u64) != 0u64
+    let hi = (boundary_id >> 32u64) & 0xFFFFu64
+    let lo = (boundary_id >> 16u64) & 0xFFFFu64
+    let old_fixed = boundary_id & 0xFFFFu64
+    let min_cells = if horizontal_boundary { TILE_MIN_ROWS } else { TILE_MIN_COLS }
+    let before = Vec.new<u64>()
+    let after = Vec.new<u64>()
+    for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating { continue }
+        let r = p.tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        if horizontal_boundary {
+            if r.x >= lo && r.x + r.width <= hi {
+                if r.y + r.height == old_fixed { before.push(p.id) }
+                else if r.y == old_fixed + 1u64 { after.push(p.id) }
             }
-            let _ = (first, second)
-            set_split_ratio(mut w.cells, split_cell_id, mut_ratio)
+        } else {
+            if r.y >= lo && r.y + r.height <= hi {
+                if r.x + r.width == old_fixed { before.push(p.id) }
+                else if r.x == old_fixed + 1u64 { after.push(p.id) }
+            }
         }
-        _ => false,
     }
+    if before.len() == 0u64 || after.len() == 0u64 {
+        return (false, encode_boundary(horizontal_boundary, old_fixed, lo, hi))
+    }
+    let target = if horizontal_boundary { y } else { x }
+    // Legal range: before panes keep their origin and need min_cells width;
+    // after panes keep their far edge and need min_cells as well.
+    let min_gap: u64 = 0u64
+    let max_gap: u64 = std.u64.MAX
+    for pid in before {
+        if find_pane_index(w, pid) is .Some(pi) {
+            let r = w.panes[pi].tiled_rect
+            let origin = if horizontal_boundary { r.y } else { r.x }
+            let need = origin + min_cells
+            if need > min_gap { min_gap = need }
+        }
+    }
+    for pid in after {
+        if find_pane_index(w, pid) is .Some(pi) {
+            let r = w.panes[pi].tiled_rect
+            let edge = if horizontal_boundary { r.y + r.height } else { r.x + r.width }
+            if edge < min_cells + 1u64 { return (false, encode_boundary(horizontal_boundary, old_fixed, lo, hi)) }
+            let limit = edge - min_cells - 1u64
+            if limit < max_gap { max_gap = limit }
+        }
+    }
+    if max_gap == std.u64.MAX || min_gap > max_gap { return (false, encode_boundary(horizontal_boundary, old_fixed, lo, hi)) }
+    let new_gap = if target < min_gap { min_gap } else if target > max_gap { max_gap } else { target }
+    let rebased = encode_boundary(horizontal_boundary, new_gap, lo, hi)
+    if new_gap == old_fixed { return (false, rebased) }
+    let delta = if new_gap > old_fixed { new_gap - old_fixed } else { old_fixed - new_gap }
+    let grow = new_gap > old_fixed
+    for pid in before {
+        if find_pane_index(w, pid) is .Some(pi) {
+            let r = w.panes[pi].tiled_rect
+            let nr = if horizontal_boundary {
+                Rect { x: r.x, y: r.y, width: r.width, height: if grow { r.height + delta } else { r.height - delta } }
+            } else {
+                Rect { x: r.x, y: r.y, width: if grow { r.width + delta } else { r.width - delta }, height: r.height }
+            }
+            w.panes[pi].tiled_rect = nr
+        }
+    }
+    for pid in after {
+        if find_pane_index(w, pid) is .Some(pi) {
+            let r = w.panes[pi].tiled_rect
+            let nr = if horizontal_boundary {
+                Rect { x: r.x, y: if grow { r.y + delta } else { r.y - delta }, width: r.width, height: if grow { r.height - delta } else { r.height + delta } }
+            } else {
+                Rect { x: if grow { r.x + delta } else { r.x - delta }, y: r.y, width: if grow { r.width - delta } else { r.width + delta }, height: r.height }
+            }
+            w.panes[pi].tiled_rect = nr
+        }
+    }
+    recompute_weights(mut w)
+    (true, rebased)
 }
 
 /// Moves a floating pane's top-left corner to `(x, y)`, keeping its size and

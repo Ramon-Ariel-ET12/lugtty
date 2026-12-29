@@ -259,12 +259,20 @@ priv fn attach_session(session_name: str, create_missing: bool) -> u8 needs { st
         }
     }
     let (cols, rows) = terminal_size()
+    let origin_server = std.sys.Env.var("LUGTTY_SERVER") ?? ""
+    let origin_session = match std.sys.Env.var("LUGTTY_SESSION") {
+        .Some(raw) => try { std.num.parse_u64(raw)? } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        },
+        .None => 0u64,
+    }
     let attach_cmd = if create_missing {
         lugtty.protocol.Command.AttachOrCreate { session: session_name.clone(), name: "client", cols, rows, shell: "" }
     } else {
         lugtty.protocol.Command.Attach { session: session_name.clone(), name: "client", cols, rows }
     }
-    let attach_req = lugtty.protocol.encode_request(1u64, move attach_cmd)
+    let attach_req = lugtty.protocol.encode_attach_request(1u64, move attach_cmd, origin_server, origin_session)
     if !send_line(raw, attach_req) {
         write_stderr("Error: Cannot talk to the lugtty server.\n")
         close_raw(raw)

@@ -18,6 +18,23 @@ priv fn pump_until(mut rt: lugtty.runtime.Runtime, needle: str, scrollback: bool
     false
 }
 
+test "nested attach guard blocks same-session and cyclic attaches but allows independent sessions" {
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.Config.new()
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let ci = lugtty.runtime.runtime_add_loopback_client(mut rt, 5u64, 100u64, 30u64)
+        rt.conns[ci].origin_session = 1u64
+        // Attaching session 1 from inside itself is always rejected.
+        assert lugtty.runtime.attach_origin_blocked(rt, 1u64, 1u64)
+        // Re-attaching the containing session from inside its nested child closes a cycle.
+        assert lugtty.runtime.attach_origin_blocked(rt, 1u64, 5u64)
+        // Independent sessions and requests from outside Lugtty remain allowed.
+        assert !lugtty.runtime.attach_origin_blocked(rt, 9u64, 1u64)
+        assert !lugtty.runtime.attach_origin_blocked(rt, 1u64, 0u64)
+    }
+}
+
 test "live PTY inherits environment, uses configured shell and closes last pane cleanly" {
     if std.os.target_os() >= 2u8 {
         return

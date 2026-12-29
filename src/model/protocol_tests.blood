@@ -226,6 +226,12 @@ test "extended automation requests roundtrip and aliases decode" {
         }
         _ => assert false,
     }
+    let nested_wire = lugtty.protocol.encode_attach_request(10, .Attach { session: "dev", name: "client", cols: 100, rows: 30 }, "srv-1", 1u64)
+    let nested_req = lugtty.protocol.decode_request(nested_wire)?
+    assert nested_req.origin_server == "srv-1"
+    assert nested_req.origin_session == 1u64
+    assert attach_req.origin_server.len() == 0u64
+    assert attach_req.origin_session == 0u64
     let shutdown_wire = lugtty.protocol.encode_request(8, .ServerShutdown)
     assert shutdown_wire.contains("server.shutdown")
     let shutdown_req = lugtty.protocol.decode_request(shutdown_wire)?

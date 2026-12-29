@@ -960,11 +960,23 @@ pub fn resize_pane(mut s: lugtty.model.Server, pane: Option<u64>, dir: lugtty.mo
         .None => fail .PaneNotFound,
     }
     let target = if pane is .Some(p) { p } else { s.windows[wi].active_pane }
+    let prev_active = s.windows[wi].active_pane
+    if target != prev_active {
+        // pane.resize targets the named pane without stealing focus.
+        let _ = try {
+            s.windows[wi].focus_pane(target)?
+        } catch {
+            err => fail Error.Model(err),
+        }
+        s.windows[wi].active_pane = target
+    }
     let changed = s.windows[wi].resize_active(dir, step)
+    if target != prev_active {
+        s.windows[wi].active_pane = prev_active
+    }
     if changed {
         s.event_seq += 1
     }
-    let _ = target
     changed
 }
 

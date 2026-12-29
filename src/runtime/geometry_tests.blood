@@ -46,3 +46,39 @@ test "PTY and VT dimensions stay identical to tiled geometry after split and res
         assert r1.width + 1u64 + r2.width == w2.area.width
     }
 }
+
+test "grid cell resize keeps every pane PTY and VT dimension equal to its rect" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nnotify {\n    internal false\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "grid", cwd: "/tmp", shell: "" })?
+        let root_pane = rt.model.windows[0u64].panes[0u64].id
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Columns, ratio_bp: 5000u64, command: "", shell: "" })?
+        let tr = rt.model.windows[0u64].active_pane
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Rows, ratio_bp: 5000u64, command: "", shell: "" })?
+        let br = rt.model.windows[0u64].active_pane
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .Some(root_pane), axis: .Rows, ratio_bp: 5000u64, command: "", shell: "" })?
+        lugtty.runtime.runtime_pump(mut rt, 5_000_000u64)
+        let top0 = rt.model.windows[0u64].pane_rect(tr)?
+        // Resizing the bottom-right cell left must not move the top row's
+        // divider, and every live PTY/VT pair follows the new rects.
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneResize { pane: .Some(br), direction: .Left, step: 20u64 })?
+        lugtty.runtime.runtime_pump(mut rt, 5_000_000u64)
+        let w = rt.model.windows[0u64]
+        assert w.pane_rect(tr)? == top0
+        for pi in 0..w.panes.len() {
+            let pid = w.panes[pi].id
+            let inner = lugtty.runtime.pane_inner_rect(w, w.panes[pi])
+            let rect = w.pane_rect(pid)?
+            assert inner == rect
+            for li in 0..rt.panes.len() {
+                if rt.panes[li].pane_id == pid {
+                    assert rt.panes[li].term.cols() == inner.width
+                    assert rt.panes[li].term.rows() == inner.height
+                }
+            }
+        }
+    }
+}

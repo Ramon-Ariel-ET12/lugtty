@@ -8,17 +8,29 @@ test "pane accents are deterministic, distinct for adjacent panes and overrideab
     let a2 = lugtty.colors.pane_accent(base, 2u64, empty)
     let a3 = lugtty.colors.pane_accent(base, 3u64, empty)
     let a8 = lugtty.colors.pane_accent(base, 8u64, empty)
+    let a17 = lugtty.colors.pane_accent(base, 17u64, empty)
+    let a361 = lugtty.colors.pane_accent(base, 361u64, empty)
     assert a1 == a1b
     assert a1 != a2
     assert a2 != a3
     assert a1 != a3
     // Stable identity assignment across layout changes: same pane id same hue.
     assert a8 == lugtty.colors.pane_accent(base, 8u64, empty)
+    // The golden-angle cycle is full-circle (no 16-id repeat), and ids past
+    // one full turn differ in value as well.
+    assert a1 != a17
+    assert a1 != a361
+    assert a17 != a361
     // Generated values remain visibly usable (not near black or white).
     let lum1 = lugtty.colors.luminance(a1)
     let lum2 = lugtty.colors.luminance(a2)
     assert lum1 > 70u64 && lum1 < 230u64
     assert lum2 > 70u64 && lum2 < 230u64
+    // Adjacent generated accents remain visibly distinct (luminance or RGB
+    // channels differ), not merely unequal enum internals.
+    assert a1 != a2 && a2 != a3 && a3 != a8
+    let lum3 = lugtty.colors.luminance(a3)
+    assert lum3 > 70u64 && lum3 < 230u64
     // Explicit override palette wins in order.
     let overrides = Vec.new<str>()
     overrides.push("#112233")

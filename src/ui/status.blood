@@ -118,6 +118,13 @@ pub fn format_cwd(cwd: str, home: str, max_w: u64) -> str {
 }
 
 pub fn layout(cols: u64, mode: str, git: str, cwd: str, home: str, tabs: Vec<TabInput>, active_tab: u64, procs: u64, session: str) -> Line {
+    layout_procs(cols, mode, git, cwd, home, tabs, active_tab, "${procs}", session)
+}
+
+/// Layout entry point with a preformatted process-count string (for an icon +
+/// count status indicator). The public numeric `layout` wrapper remains
+/// unchanged for callers and tests.
+pub fn layout_procs(cols: u64, mode: str, git: str, cwd: str, home: str, tabs: Vec<TabInput>, active_tab: u64, procs: str, session: str) -> Line {
     let segs = Vec.new<Segment>()
     let line = Line { cols, segments: segs }
     if cols == 0u64 {
@@ -132,7 +139,7 @@ pub fn layout(cols: u64, mode: str, git: str, cwd: str, home: str, tabs: Vec<Tab
         }
         return line
     }
-    let proc_text = "${procs}"
+    let proc_text = procs.clone()
     let session_full = session.clone()
     let show_git = git.len() > 0u64 && cols >= 48u64
     let show_cwd = cols >= 28u64

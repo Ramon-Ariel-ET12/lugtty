@@ -124,6 +124,21 @@ test "narrow status layouts never overflow and keep active tab accessible" {
     }
 }
 
+test "status layout with icon-prefixed segments stays bounded on narrow terminals" {
+    let tabs = Vec.new<lugtty.status.TabInput>()
+    tabs.push(lugtty.status.TabInput { id: 1u64, label: "1:main" })
+    for cols in 1u64..121u64 {
+        let line = lugtty.status.layout_procs(cols, ">_ NORMAL", "git main●", "/home/ada/projects", "/home/ada", tabs, 0u64, "* 4", "s dev")
+        for i in 0..line.segments.len() {
+            let seg = line.segments[i]
+            assert seg.x + seg.width <= cols
+        }
+    }
+    let wide = lugtty.status.layout_procs(120u64, ">_ NORMAL", "git main●", "~", "", tabs, 0u64, "* 4", "s dev")
+    assert seg_text(wide, lugtty.status.KIND_PROC) == "* 4"
+    assert seg_text(wide, lugtty.status.KIND_SESSION) == "s dev"
+}
+
 test "tab widths redistribute dynamically for many tabs" {
     let tabs = Vec.new<lugtty.status.TabInput>()
     for i in 0..12u64 {

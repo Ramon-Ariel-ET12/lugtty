@@ -52,13 +52,13 @@ Default Leader bindings mirror the local Zellij configuration (`Alt+Space` leade
 
 Hide, modal, raise, tile, and notifications palette actions remain available through the command palette. User `bind` entries can override any default; `bind mode="normal" ...` adds direct chords without changing the defaults.
 
-### Pane cards and names
+### Tiled panes and pane names
 
-Tiled panes render as rounded cards with a one-cell geometric divider between pane rectangles. Each card's top border shows its pane index, semantic pane icon, and pane title (initially the program title, updated from OSC title changes or `Leader .` rename). Resize mode highlights the divider being adjusted. Pane identity/name survives split, float/tile, move, rotation, and terminal resize.
+Tiled panes are borderless full-rectangle terminals separated by the one-cell shared divider grid (the original pre-card layout restored after rounded tiled cards caused geometry/rendering regressions). Floating panes and overlays alone use rounded cards. Active pane divider boundaries are emphasized in bold `border-active`; inactive dividers use deterministic pane accents. Pane names/OSC titles and indices remain editable with `Leader .`/`,` and are shown in floating pane headers and Session Manager pane rows with the terminal/pane icon; pane identity and name survive split, float/tile, move, rotation, and terminal resize.
 
 ### Resize mode
 
-Persistent until `q`/`Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` grow the active pane on that side using the adjacent facing boundary (e.g. in a 3-column layout, `Left` on the middle pane moves its left boundary; at a viewport edge the resize inverts on the nearest boundary). `=` grows all touching borders and `-` shrinks them. Floating panes grow the named edge, or invert at a viewport edge. One-cell divider geometry is shared with mouse divider dragging. The status bar shows `RESIZE`.
+Persistent until `q`/`Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` expand the active pane on that side by moving only the adjacent boundary segment (e.g. in a 3-column layout `Left` on the middle pane grows it toward the left; in a 2x2 grid a bottom-row resize leaves the top row untouched). At a viewport edge with no neighbor on that side, Increase inverts to shrinking the opposite edge (Zellij behavior); a neighbor blocked by minimum size is a clean no-op. `=` grows all touching borders and `-` shrinks them. Floating panes grow the named edge, or invert at a viewport edge. One-cell divider geometry and gap-cell pointer coordinates are shared with mouse divider dragging (dragging repeatedly tracks the same segment). The status bar shows `RESIZE`.
 
 ### Move mode
 
@@ -135,7 +135,7 @@ Open with `?` or `Space` in Leader mode. The palette is built from the centraliz
 
 ## Status bar
 
-One plain single-line terminal row, positioned top or bottom (`status position="bottom"`), or hidden (`hidden`) for zero chrome. There is no card, rounded container, decorative background, Leader helper, or redundant icon by default.
+One single-line terminal row, positioned top or bottom (`status position="bottom"`), or hidden (`hidden`) for zero chrome. There is no card, rounded container, decorative background, or Leader helper; icons are restrained and semantic (mode, Git branch/dirty, process, session) with ASCII fallbacks.
 
 The exact logical order is:
 
@@ -143,9 +143,9 @@ The exact logical order is:
 <MODE> | <GIT BRANCH> | <WORKING DIRECTORY> | <TABS> | <RUNNING PROCESSES> | <SESSION>
 ```
 
-- Left: current mode label (`NORMAL`, `LEADER`, `RESIZE`, `MOVE`, `SCROLL`, `SEARCH`, `MANAGER`, `NOTIFS`, `PROMPT`, `LOCKED`), Git branch with `*` dirty marker (omitted outside repos or when Git is disabled), and the active pane's working directory. `$HOME` is shortened to `~`; long paths truncate from the front (`…/last/components`) to keep trailing components.
+- Left: current mode icon/label (`NORMAL`, `LEADER`, `RESIZE`, `MOVE`, `SCROLL`, `SEARCH`, `MANAGER`, `NOTIFS`, `PROMPT`, `LOCKED`), Git branch/dirty indicator (omitted outside repos or when Git is disabled), and the active pane's working directory. `$HOME` is shortened to `~`; long paths truncate from the front (`…/last/components`) to keep trailing components.
 - Center: tab strip `index:name`, active tab highlighted, occupying the flexible middle region. Widths are distributed dynamically; narrow terminals keep the active tab accessible and clip gracefully.
-- Right: running user-process count and session name.
+- Right: running user-process icon/count and session icon/name.
 - Missing segments drop in priority order on narrow terminals; no segment can overflow the terminal width or trigger autowrap/scrolling. Clicking a tab switches to it; clicking the mode or session segment opens the Session Manager.
 
 ## Notifications
@@ -168,7 +168,7 @@ Warnings, errors, and program completions are delivered as internal rounded-card
 - Click the status mode/session segments to open the Session Manager and tab labels to switch tabs.
 - Click a pane to focus it.
 - Drag inside a pane to select; release copies via OSC 52 (`clipboard "osc52"`).
-- Drag tiled dividers to resize splits using the same ratio/minimum-size model as Resize mode.
+- Drag tiled dividers to resize only the boundary segment under the pointer using the same rectangulation/minimum-size model as Resize mode; each grid row/column resizes independently.
 - Drag a float title bar to move; drag sides/corners to resize.
 - Wheel scrolls terminal history, or passes through to applications that enable mouse reporting (`1000/1002/1006` modes). Coordinates are translated into the pane's inner grid.
 - Menus, Session Manager, and Notification history capture the pointer while open; clicking outside closes them.
@@ -182,7 +182,7 @@ New panes resolve their shell in order:
 3. `$SHELL`.
 4. `/bin/sh`.
 
-Interactive panes start as login shells (`-l`). The environment is inherited from the server with `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=lugtty`, `SHELL`, and `LUGTTY`/`LUGTTY_PANE`/`LUGTTY_SESSION` markers.
+Interactive panes start as login shells (`-l`). The environment is inherited from the server with `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=lugtty`, `SHELL`, and `LUGTTY`/`LUGTTY_PANE`/`LUGTTY_SESSION`/`LUGTTY_SERVER` markers. Attaching to the same session from inside itself (or a cyclic nested session) is rejected with `nested_attach` before mutating clients or layout; attaching to an independent session remains allowed.
 
 ## Git and running commands
 
@@ -217,7 +217,7 @@ Theme block keys:
 - Accent and states: `accent`, `accent-foreground`/`accent-fg`, `success`, `warning`, `error`, `info`
 - Selection and search: `selection`, `selection-foreground`/`selection-fg`, `search`, `search-current`
 - Surfaces: `surface`, `card`/`card-background`, `overlay`/`overlay-background`, `menu`/`menu-background`, `notification`/`notification-background`, `shadow`
-- Pane accents: `pane-color` / `pane-colors` takes one or more hex/name colors; without overrides accents are generated deterministically from `accent` and pane id, stable across layout/focus changes and distinct for adjacent panes.
+- Pane accents: `pane-color` / `pane-colors` takes one or more hex/name colors; without overrides accents are generated deterministically with a full-circle golden-angle hue from `accent` and stable pane id (with value variation past 360 identities), stable across layout/focus changes and distinct for adjacent panes; active dividers are bold and use `border-active`.
 - Borders: `border`, `border-active`, `border-style` (`rounded`, `square`, `heavy`, `ascii`, `none`)
 - Status: `status-background`, `status-bg`/`status-background-color`, `status-foreground`, `status-accent`
 

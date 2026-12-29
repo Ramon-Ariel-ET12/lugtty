@@ -46,7 +46,7 @@ pub fn mode_move(s: Style) -> str {
 }
 
 pub fn mode_scroll(s: Style) -> str {
-    if s == .Ascii { "~" } else { "\u{f07d}" }
+    if s == .Ascii { "S" } else { "\u{f07d}" }
 }
 
 pub fn mode_search(s: Style) -> str {
@@ -54,7 +54,7 @@ pub fn mode_search(s: Style) -> str {
 }
 
 pub fn mode_lock(s: Style) -> str {
-    if s == .Ascii { "L" } else { "\u{f023}" }
+    if s == .Ascii { "K" } else { "\u{f023}" }
 }
 
 pub fn mode_menu(s: Style) -> str {
@@ -62,7 +62,7 @@ pub fn mode_menu(s: Style) -> str {
 }
 
 pub fn mode_manager(s: Style) -> str {
-    if s == .Ascii { "M" } else { "\u{f013}" }
+    if s == .Ascii { "G" } else { "\u{f013}" }
 }
 
 pub fn mode_notifications(s: Style) -> str {
@@ -70,7 +70,7 @@ pub fn mode_notifications(s: Style) -> str {
 }
 
 pub fn mode_prompt(s: Style) -> str {
-    if s == .Ascii { ">" } else { "\u{f120}" }
+    if s == .Ascii { ">" } else { "\u{f054}" }
 }
 
 // Entity icons
@@ -95,7 +95,7 @@ pub fn tiled(s: Style) -> str {
 }
 
 pub fn layout(s: Style) -> str {
-    if s == .Ascii { "L" } else { "\u{f0c5}" }
+    if s == .Ascii { "L" } else { "\u{f00a}" }
 }
 
 pub fn git(s: Style) -> str {
@@ -131,7 +131,7 @@ pub fn process(s: Style) -> str {
 }
 
 pub fn manager(s: Style) -> str {
-    if s == .Ascii { "M" } else { "\u{f013}" }
+    if s == .Ascii { "G" } else { "\u{f013}" }
 }
 
 // Action icons

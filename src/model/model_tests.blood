@@ -192,16 +192,19 @@ test "gap hit testing and ratio dragging resize splits" {
     let split = w.gap_split_at(49u64, 5u64) ?? 0u64
     assert split != 0u64
     assert w.gap_split_at(10u64, 5u64) is .None
+    // The pointer coordinate names the divider gap cell itself: dragging the
+    // gap to column 29 leaves pane 1 at x..28 (width 29), gap at 29, pane 2
+    // starting at 30.
     assert w.resize_split_to(split, 29u64, 5u64)
-    assert w.pane_rect(1)?.width == 28u64
-    assert w.pane_rect(2)?.x == 29u64
+    assert w.pane_rect(1)?.width == 29u64
+    assert w.pane_rect(2)?.x == 30u64
     // Row splits expose a horizontal divider.
     let p3 = lugtty.model.Pane.new(3, "bottom", "sh")
     let _ = w.split_pane(2, move p3, .Rows, 5000)?
     let rsplit = w.gap_split_at(70u64, 14u64) ?? 0u64
     assert rsplit != 0u64
     assert w.resize_split_to(rsplit, 70u64, 9u64)
-    assert w.pane_rect(2)?.height == 8u64
+    assert w.pane_rect(2)?.height == 9u64
 }
 
 test "floating panes can be moved and resized with clamping" {
@@ -340,45 +343,19 @@ priv fn test_cell_index(cells: Vec<lugtty.model.LayoutCell>, id: u64) -> Option<
     .None
 }
 
-priv fn assert_grid_invariants(w: lugtty.model.Window, area: lugtty.model.Rect) {
-    // Every split reserves exactly one terminal cell and its two children fill
-    // the parent rectangle without gaps or overlap.
-    for i in 0..w.cells.len() {
-        match w.cells[i].kind {
-            lugtty.model.CellKind.Split { axis, first, second, .. } => {
-                let p = w.cells[i].rect
-                assert p.x >= area.x && p.y >= area.y
-                assert p.x + p.width <= area.x + area.width
-                assert p.y + p.height <= area.y + area.height
-                let fi = test_cell_index(w.cells, first) ?? 999u64
-                let si = test_cell_index(w.cells, second) ?? 999u64
-                assert fi < w.cells.len() && si < w.cells.len()
-                let f = w.cells[fi].rect
-                let s = w.cells[si].rect
-                if axis == .Columns {
-                    assert f.x == p.x && f.y == p.y && f.height == p.height
-                    assert s.y == p.y && s.height == p.height
-                    assert s.x == f.x + f.width + 1u64
-                    assert s.x + s.width == p.x + p.width
-                } else {
-                    assert f.x == p.x && f.y == p.y && f.width == p.width
-                    assert s.x == p.x && s.width == p.width
-                    assert s.y == f.y + f.height + 1u64
-                    assert s.y + s.height == p.y + p.height
-                }
-            }
-            _ => (),
-        }
-    }
-    // Tiled pane rectangles are disjoint, nonzero and inside the terminal.
+priv fn grid_failure(w: lugtty.model.Window, area: lugtty.model.Rect) -> u64 {
+    // Tiled rectangulation invariants: every pane is inside the area, panes
+    // never overlap or touch border-to-border without the one-cell divider
+    // gap, and every row/column band is a valid rectangulation. Tree cells
+    // track structure only; pane rectangles are authoritative.
+    let fail_code: u64 = 0u64
     for pi in 0..w.panes.len() {
         let p = w.panes[pi]
         if p.floating { continue }
         let r = w.pane_rect(p.id) ?? lugtty.model.Rect.empty()
-        assert r.width > 0u64 && r.height > 0u64
-        assert r.x >= area.x && r.y >= area.y
-        assert r.x + r.width <= area.x + area.width
-        assert r.y + r.height <= area.y + area.height
+        if r.width == 0u64 || r.height == 0u64 { fail_code = 1000000u64 + area.width }
+        if r.x < area.x || r.y < area.y { fail_code = 2000000u64 + area.width }
+        if r.x + r.width > area.x + area.width || r.y + r.height > area.y + area.height { fail_code = pi * 1000000000u64 + r.x * 10000000u64 + r.y * 100000u64 + r.width * 1000u64 + r.height }
         for qi in pi + 1u64..w.panes.len() {
             let q = w.panes[qi]
             if q.floating { continue }
@@ -393,33 +370,49 @@ priv fn assert_grid_invariants(w: lugtty.model.Window, area: lugtty.model.Rect) 
                 let b = if r.y + r.height < s.y + s.height { r.y + r.height } else { s.y + s.height }
                 if b > a { b - a } else { 0u64 }
             }
-            assert ox == 0u64 || oy == 0u64
+            if ox > 0u64 && oy > 0u64 { fail_code = 4000000u64 + area.width }
+            // Pairs sharing a perpendicular span must keep at least the
+            // one-cell divider gap between them (never touching/overlapping).
+            if oy > 0u64 {
+                let gap = if r.x >= s.x + s.width { r.x - (s.x + s.width) } else if s.x >= r.x + r.width { s.x - (r.x + r.width) } else { 0u64 }
+                if gap < 1u64 { fail_code = 5000000u64 + area.width }
+            }
+            if ox > 0u64 {
+                let gap = if r.y >= s.y + s.height { r.y - (s.y + s.height) } else if s.y >= r.y + r.height { s.y - (r.y + r.height) } else { 0u64 }
+                if gap < 1u64 { fail_code = 6000000u64 + area.width }
+            }
         }
     }
+    fail_code
+}
+
+priv fn assert_grid_invariants(w: lugtty.model.Window, area: lugtty.model.Rect) {
+    let fail = grid_failure(w, area)
+    assert fail == 0u64
 }
 
 test "dynamic layouts obey one-cell divider grid invariants" {
     let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
     let p1 = lugtty.model.Pane.new(1, "one", "sh")
     let w = lugtty.model.Window.create(10, "main", move p1, area)
-    assert_grid_invariants(w, area)
+    assert grid_failure(w, area) == 0u64
     // 2 panes horizontal.
     let p2 = lugtty.model.Pane.new(2, "two", "sh")
     let _ = w.split_pane(1, move p2, .Columns, 6000)?
-    assert_grid_invariants(w, area)
+    assert grid_failure(w, area) == 0u64
     // 3-pane nested T layout.
     let p3 = lugtty.model.Pane.new(3, "three", "sh")
     let _ = w.split_pane(2, move p3, .Rows, 5000)?
-    assert_grid_invariants(w, area)
+    assert grid_failure(w, area) == 0u64
     // 4-pane nested arrangement.
     let p4 = lugtty.model.Pane.new(4, "four", "sh")
     let _ = w.split_pane(3, move p4, .Columns, 5000)?
-    assert_grid_invariants(w, area)
+    assert grid_failure(w, area) == 0u64
     // Terminal resize and close-after-resize keep invariants.
     w.relayout(lugtty.model.Rect { x: 0, y: 0, width: 80, height: 24 })
-    assert_grid_invariants(w, w.area)
+    assert grid_failure(w, w.area) == 0u64
     let _ = w.remove_pane(2)?
-    assert_grid_invariants(w, w.area)
+    assert grid_failure(w, w.area) == 0u64
     assert w.tiled_count() == 3u64
 
     // 6-pane grid: 3 columns, each split into top/bottom rows.
@@ -432,9 +425,9 @@ test "dynamic layouts obey one-cell divider grid invariants" {
     let _ = w6.split_pane(2, move lugtty.model.Pane.new(5, "q5", "sh"), .Rows, 5000)?
     let _ = w6.split_pane(3, move lugtty.model.Pane.new(6, "q6", "sh"), .Rows, 5000)?
     assert w6.tiled_count() == 6u64
-    assert_grid_invariants(w6, a6)
+    assert grid_failure(w6, a6) == 0u64
     w6.relayout(lugtty.model.Rect { x: 0, y: 0, width: 61, height: 19 })
-    assert_grid_invariants(w6, w6.area)
+    assert grid_failure(w6, w6.area) == 0u64
 
     // 8-pane grid: 4 quadrants, each split into two rows.
     let a8 = lugtty.model.Rect { x: 0, y: 0, width: 140, height: 42 }
@@ -448,7 +441,7 @@ test "dynamic layouts obey one-cell divider grid invariants" {
     let _ = w8.split_pane(3, move lugtty.model.Pane.new(7, "r7", "sh"), .Rows, 5000)?
     let _ = w8.split_pane(4, move lugtty.model.Pane.new(8, "r8", "sh"), .Rows, 5000)?
     assert w8.tiled_count() == 8u64
-    assert_grid_invariants(w8, a8)
+    assert grid_failure(w8, a8) == 0u64
 }
 
 test "pane resize is local, directional, reversible and respects minimums" {
@@ -599,6 +592,181 @@ test "uniform resize, boundary-aware float resize and pane rotation are consiste
     assert r3.width >= r2.width && r3.height >= r2.height
     assert r3.x >= area.x && r3.x + r3.width <= area.x + area.width
     assert r3.y >= area.y && r3.y + r3.height <= area.y + area.height
+}
+
+test "2x2 grid cell resize affects only its row or column and reverses exactly" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = lugtty.model.Window.create(10, "grid", move lugtty.model.Pane.new(1, "tl", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "tr", "sh"), .Columns, 5000)?
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(3, "bl", "sh"), .Rows, 5000)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(4, "br", "sh"), .Rows, 5000)?
+    assert_grid_invariants(w, area)
+    let tl0 = w.pane_rect(1)?
+    let tr0 = w.pane_rect(2)?
+    let bl0 = w.pane_rect(3)?
+    let br0 = w.pane_rect(4)?
+    assert tl0.y == tr0.y && bl0.y == br0.y && tl0.height == tr0.height && bl0.height == br0.height
+    // Resizing the bottom-right cell left changes only the bottom row; the
+    // top row's horizontal split must stay exactly unchanged.
+    let _ = w.focus_pane(4)?
+    assert w.resize_active(.Left, 10u64)
+    let tl1 = w.pane_rect(1)?
+    let tr1 = w.pane_rect(2)?
+    let bl1 = w.pane_rect(3)?
+    let br1 = w.pane_rect(4)?
+    assert tl1 == tl0
+    assert tr1 == tr0
+    assert br1.width > br0.width && br1.x < br0.x
+    assert bl1.width < bl0.width && bl1.x == bl0.x
+    assert bl1.x + bl1.width + 1u64 == br1.x
+    assert bl1.height == bl0.height && br1.height == br0.height
+    // Opposite direction restores the exact geometry.
+    assert w.resize_active(.Right, 10u64)
+    assert w.pane_rect(1)? == tl0
+    assert w.pane_rect(2)? == tr0
+    assert w.pane_rect(3)? == bl0
+    assert w.pane_rect(4)? == br0
+    // Up/Down affects only the right column; the left column stays unchanged.
+    assert w.resize_active(.Up, 10u64)
+    let tl2 = w.pane_rect(1)?
+    let bl2 = w.pane_rect(3)?
+    let tr2 = w.pane_rect(2)?
+    let br2 = w.pane_rect(4)?
+    assert tl2 == tl0
+    assert bl2 == bl0
+    assert br2.height > br0.height && br2.y < br0.y
+    assert tr2.height < tr0.height && tr2.y == tr0.y
+    assert tr2.y + tr2.height + 1u64 == br2.y
+    assert w.resize_active(.Down, 10u64)
+    assert w.pane_rect(4)? == br0
+    assert w.pane_rect(2)? == tr0
+    assert_grid_invariants(w, area)
+}
+
+test "three-by-two grid cell resize never moves unrelated rows or columns" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 120, height: 40 }
+    let w = lugtty.model.Window.create(10, "grid32", move lugtty.model.Pane.new(1, "a", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "b", "sh"), .Columns, 3333)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(3, "c", "sh"), .Columns, 5000)?
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(4, "d", "sh"), .Rows, 5000)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(5, "e", "sh"), .Rows, 5000)?
+    let _ = w.split_pane(3, move lugtty.model.Pane.new(6, "f", "sh"), .Rows, 5000)?
+    let mut_vals = Vec.new<lugtty.model.Rect>()
+    for pid in 1u64..7u64 { mut_vals.push(w.pane_rect(pid)?) }
+    let _ = w.focus_pane(6)?
+    assert w.resize_active(.Left, 10u64)
+    // Bottom-right grows left; bottom-middle shrinks; bottom-left and every
+    // pane in the top row remain exactly unchanged.
+    assert w.pane_rect(1)? == mut_vals[0u64]
+    assert w.pane_rect(2)? == mut_vals[1u64]
+    assert w.pane_rect(3)? == mut_vals[2u64]
+    assert w.pane_rect(4)? == mut_vals[3u64]
+    assert w.pane_rect(5)?.width < mut_vals[4u64].width
+    assert w.pane_rect(6)?.width > mut_vals[5u64].width
+    assert w.pane_rect(6)?.x < mut_vals[5u64].x
+    assert_grid_invariants(w, area)
+}
+
+test "tall neighbor T-junction resizes the nailed boundary run coherently" {
+    // Left stack (a,b,d) beside one tall pane (c): resizing b right must move
+    // the full shared right boundary so c stays rectangular and a/d stay
+    // aligned with b.
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = lugtty.model.Window.create(10, "tj", move lugtty.model.Pane.new(1, "a", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "c", "sh"), .Columns, 5000)?
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(3, "b", "sh"), .Rows, 3333)?
+    let _ = w.split_pane(3, move lugtty.model.Pane.new(4, "d", "sh"), .Rows, 5000)?
+    // Pane 3 is the middle-left pane; pane 2 is the tall right pane.
+    let c0 = w.pane_rect(2)?
+    let a0 = w.pane_rect(1)?
+    let b0 = w.pane_rect(3)?
+    let d0 = w.pane_rect(4)?
+    let _ = w.focus_pane(3)?
+    assert w.resize_active(.Right, 10u64)
+    let a1 = w.pane_rect(1)?
+    let b1 = w.pane_rect(3)?
+    let d1 = w.pane_rect(4)?
+    let c1 = w.pane_rect(2)?
+    assert a1.width > a0.width && b1.width > b0.width && d1.width > d0.width
+    assert a1.width == b1.width && b1.width == d1.width
+    assert c1.width < c0.width && c1.x > c0.x
+    assert c1.height == c0.height && c1.y == c0.y
+    assert b1.height == b0.height && b1.y == b0.y
+    assert_grid_invariants(w, area)
+}
+
+test "keyboard resize and mouse divider drag produce identical geometry" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let wk = lugtty.model.Window.create(10, "kb", move lugtty.model.Pane.new(1, "a", "sh"), area)
+    let _ = wk.split_pane(1, move lugtty.model.Pane.new(2, "b", "sh"), .Columns, 5000)?
+    let wm = lugtty.model.Window.create(11, "mouse", move lugtty.model.Pane.new(1, "a", "sh"), area)
+    let _ = wm.split_pane(1, move lugtty.model.Pane.new(2, "b", "sh"), .Columns, 5000)?
+    let _ = wk.focus_pane(2)?
+    assert wk.resize_active(.Left, 10u64)
+    // Initial gap is at x=49; moving it 10 cells left places the gap at 39.
+    let boundary = wm.gap_split_at(49u64, 5u64) ?? 0u64
+    assert boundary != 0u64
+    assert wm.resize_split_to(boundary, 39u64, 5u64)
+    assert wm.pane_rect(1)? == wk.pane_rect(1)?
+    assert wm.pane_rect(2)? == wk.pane_rect(2)?
+}
+
+test "jagged grid terminal relayout keeps independent row ratios and repeated mouse motion tracks the segment" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = lugtty.model.Window.create(10, "gridr", move lugtty.model.Pane.new(1, "tl", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "tr", "sh"), .Columns, 5000)?
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(3, "bl", "sh"), .Rows, 5000)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(4, "br", "sh"), .Rows, 5000)?
+    let _ = w.focus_pane(4)?
+    assert w.resize_active(.Left, 20u64)
+    let tl0 = w.pane_rect(1)?
+    let bl0 = w.pane_rect(3)?
+    let br0 = w.pane_rect(4)?
+    w.relayout(lugtty.model.Rect { x: 0, y: 0, width: 200, height: 40 })
+    assert grid_failure(w, w.area) == 0u64
+    let tl = w.pane_rect(1)?
+    let tr = w.pane_rect(2)?
+    let bl = w.pane_rect(3)?
+    let br = w.pane_rect(4)?
+    assert tl.width > tl0.width && bl.width > bl0.width && br.width > br0.width
+    assert tl.x == 0u64 && bl.x == 0u64
+    assert tr.x == tl.x + tl.width + 1u64
+    assert br.x == bl.x + bl.width + 1u64
+    // Bottom row keeps its wider right cell after scaling; top row keeps the
+    // original near-even split.
+    assert bl.width < tl.width
+    assert br.width > tr.width
+    assert tl.width < tr.width
+    assert bl.width < br.width
+    assert tl.y == 0u64 && tr.y == 0u64 && tl.height == tr.height
+    assert bl.y == tl.height + 1u64 && br.y == tr.height + 1u64
+    assert bl.height == br.height
+    // Two incremental mouse motion events move the same boundary segment.
+    let wm = lugtty.model.Window.create(11, "drag", move lugtty.model.Pane.new(1, "a", "sh"), area)
+    let _ = wm.split_pane(1, move lugtty.model.Pane.new(2, "b", "sh"), .Columns, 5000)?
+    let mut_id = wm.gap_split_at(49u64, 5u64) ?? 0u64
+    assert mut_id != 0u64
+    let step1 = wm.resize_split_to_rebased(mut_id, 45u64, 5u64)
+    assert step1.0
+    assert wm.pane_rect(1)?.width == 45u64
+    let step2 = wm.resize_split_to_rebased(step1.1, 39u64, 5u64)
+    assert step2.0
+    assert wm.pane_rect(1)?.width == 39u64
+    assert wm.pane_rect(2)?.x == 40u64
+}
+
+test "minimum size clamps without resizing in the opposite direction" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 10, height: 20 }
+    let w = lugtty.model.Window.create(10, "min", move lugtty.model.Pane.new(1, "a", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "b", "sh"), .Columns, 5000)?
+    // At minimum width the left pane cannot shrink; increasing left on the
+    // right pane must be a no-op, never an inverted shrink/grow.
+    let a0 = w.pane_rect(1)?
+    let b0 = w.pane_rect(2)?
+    let _ = w.focus_pane(2)?
+    assert !w.resize_active(.Left, 10u64)
+    assert w.pane_rect(1)? == a0
+    assert w.pane_rect(2)? == b0
 }
 
 test "nested three-column resize picks the adjacent facing boundary and inverts at viewport edges" {

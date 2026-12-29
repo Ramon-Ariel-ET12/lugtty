@@ -65,6 +65,7 @@ pub struct Conn {
     pub last_input_ns: u64,
     pub client_id: u64,
     pub session_id: u64,
+    pub origin_session: u64,
     pub cols: u64,
     pub rows: u64,
     pub ui: UiMode,
@@ -152,6 +153,7 @@ pub struct Runtime {
     pub lock_raw: i32,
     pub poller: std.sys.Poller,
     pub token_seq: u64,
+    pub instance_id: str,
     pub socket_path: str,
     pub needs_render: bool,
     pub quit: bool,
@@ -311,6 +313,7 @@ priv fn new_conn(fd: i32, token: u64, cols: u64, rows: u64) -> Conn {
         last_input_ns: 0u64,
         client_id: 0u64,
         session_id: 0u64,
+        origin_session: 0u64,
         cols,
         rows,
         ui: .Normal,
@@ -655,11 +658,15 @@ pub fn resolve_shell(cfg: lugtty.config.Config) -> str needs { std.sys.Env } {
     "/bin/sh"
 }
 
-/// Terminal content rectangle inside a pane card. Every pane (tiled or
-/// floating) draws a one-cell frame with its name in the title bar; the PTY,
-/// VT renderer, mouse mapping and geometry tests all use this same inset.
+/// Terminal content rectangle inside a pane. Tiled panes use the shared
+/// one-cell divider grid directly (their PTY occupies the full allocated
+/// rectangle with no per-pane border inset); floating panes keep their
+/// rounded card frame.
 pub fn pane_inner_rect(w: lugtty.model.Window, pane: lugtty.model.Pane) -> lugtty.model.Rect {
     let r = w.pane_rect(pane.id) ?? lugtty.model.Rect.empty()
+    if !pane.floating {
+        return r
+    }
     if r.width >= 4u64 && r.height >= 3u64 {
         return lugtty.model.Rect { x: r.x + 1u64, y: r.y + 1u64, width: r.width - 2u64, height: r.height - 2u64 }
     }
@@ -716,6 +723,7 @@ priv fn spawn_live_pane(mut rt: Runtime, pane_id: u64) -> bool needs { pty.PtySy
     env_pairs.push(("TERM_PROGRAM", "lugtty"))
     env_pairs.push(("SHELL", shell.clone()))
     env_pairs.push(("LUGTTY", "1"))
+    env_pairs.push(("LUGTTY_SERVER", rt.instance_id.clone()))
     env_pairs.push(("LUGTTY_PANE", "${pane_id}"))
     if find_pane_model_index(rt.model, pane_id) is .Some((wi, _pi)) {
         let wid = rt.model.windows[wi].id
@@ -1187,8 +1195,9 @@ priv fn pane_title_text(w: lugtty.model.Window, pi: u64, icons: lugtty.icons.Sty
         .Some(code) => if code == 0 { " [done]" } else { " [exit ${code}]" },
         .None => "",
     }
-    // Semantic marker plus visible pane index and user-editable pane name.
-    let marker = if p.floating { lugtty.icons.floating(icons) } else { lugtty.icons.tiled(icons) }
+    // Pane headers identify terminal panes with the terminal/pane glyph, not
+    // the tiled-layout grid icon (which describes layout mode).
+    let marker = lugtty.icons.pane(icons)
     "${marker} ${pi + 1u64}:${p.title}${extra}"
 }
 
@@ -1344,7 +1353,7 @@ priv fn draw_gap_lines(mut f: lugtty.frame.Frame, rt: Runtime, wi: u64, theme: l
         return
     }
     let active_pid = w.active_pane
-    let active_st = theme.filled(theme.border_active, theme.bg)
+    let active_st = lugtty.frame.style_bold(theme.filled(theme.border_active, theme.bg))
     let hz: u32 = match theme.border_style {
         .Heavy => 0x2501u32,
         .Ascii => 45u32,
@@ -1363,42 +1372,42 @@ priv fn draw_gap_lines(mut f: lugtty.frame.Frame, rt: Runtime, wi: u64, theme: l
         .None => 32u32,
         _ => 0x253Cu32,
     }
-    // Paint only divider cells from the split cells themselves instead of
-    // scanning the full terminal area (hot render path).
-    for ci in 0..w.cells.len() {
-        match w.cells[ci].kind {
-            lugtty.model.CellKind.Split { axis, first, second, .. } => {
-                let rect = w.cells[ci].rect
-                let fi = for i in 0..w.cells.len() {
-                    if w.cells[i].id == first { break i }
-                } else { 9999u64 }
-                let si = for i in 0..w.cells.len() {
-                    if w.cells[i].id == second { break i }
-                } else { 9999u64 }
-                if fi >= w.cells.len() || si >= w.cells.len() { continue }
-                let fr = w.cells[fi].rect
-                let sr = w.cells[si].rect
-                if axis == .Columns {
-                    let gx = fr.x + fr.width
-                    if sr.x == gx + 1u64 && sr.width > 0u64 {
-                        let y = rect.y
-                        while y < rect.y + rect.height {
-                            draw_divider_cell(mut f, rt, wi, gx, y, active_pid, theme, active_st, hz, vt_line, cross)
-                            y += 1u64
-                        }
-                    }
-                } else {
-                    let gy = fr.y + fr.height
-                    if sr.y == gy + 1u64 && sr.height > 0u64 {
-                        let x = rect.x
-                        while x < rect.x + rect.width {
-                            draw_divider_cell(mut f, rt, wi, x, gy, active_pid, theme, active_st, hz, vt_line, cross)
-                            x += 1u64
-                        }
-                    }
-                }
+    // Paint only divider cells adjacent to tiled pane edges instead of
+    // scanning the full terminal area. Geometry is rectangulation-aware, so
+    // jagged grid rows/columns and T-junctions keep one-cell dividers.
+    let area = w.area
+    let ax0 = area.x
+    let ay0 = area.y
+    let ax1 = area.x + area.width
+    let ay1 = area.y + area.height
+    for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating || p.hidden { continue }
+        if w.zoomed && p.id != active_pid { continue }
+        let r = p.tiled_rect
+        if r.width == 0u64 || r.height == 0u64 { continue }
+        // Every internal divider is the right edge of a pane on the left or
+        // the bottom edge of a pane above. Extending each edge by one cell
+        // paints T-junction/cross cells too, without duplicate full-edge passes.
+        let gx = r.x + r.width
+        if gx < ax1 {
+            let y_end0 = r.y + r.height
+            let y_end = if y_end0 < ay1 { y_end0 + 1u64 } else { ay1 }
+            let y = if r.y < ay0 { ay0 } else { r.y }
+            while y < y_end {
+                draw_divider_cell(mut f, rt, wi, gx, y, active_pid, theme, active_st, hz, vt_line, cross)
+                y += 1u64
             }
-            _ => (),
+        }
+        let gy = r.y + r.height
+        if gy < ay1 {
+            let x_end0 = r.x + r.width
+            let x_end = if x_end0 < ax1 { x_end0 + 1u64 } else { ax1 }
+            let x = if r.x < ax0 { ax0 } else { r.x }
+            while x < x_end {
+                draw_divider_cell(mut f, rt, wi, x, gy, active_pid, theme, active_st, hz, vt_line, cross)
+                x += 1u64
+            }
         }
     }
 }
@@ -1407,27 +1416,14 @@ priv fn draw_tiled_pane(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, wi: u64
     let w = rt.model.windows[wi]
     let p = w.panes[pi]
     let r = w.pane_rect(p.id) ?? lugtty.model.Rect.empty()
-    if r.width < 2u64 || r.height < 2u64 {
+    if r.width == 0u64 || r.height == 0u64 {
         return
     }
     let bg = if theme.card_bg.is_default() { theme.bg } else { theme.card_bg }
-    let accent_color = pane_accent_color(rt, theme, p.id)
-    let border_color = if active { theme.border_active } else { accent_color }
     f.fill(r.x, r.y, r.width, r.height, 32u32, theme.filled(theme.fg, bg))
-    f.draw_box_kind(r.x, r.y, r.width, r.height, theme.filled(border_color, bg), theme.border_style)
-    if r.width >= 8u64 && r.height >= 2u64 {
-        let hz = border_h_char(theme.border_style)
-        if theme.border_style != .None {
-            f.put(r.x + 1u64, r.y, hz, theme.filled(border_color, bg))
-        }
-        let title_style = if active {
-            lugtty.frame.style_bold(theme.filled(theme.accent, bg))
-        } else {
-            theme.filled(accent_color, bg)
-        }
-        let title = " ${pane_title_text(w, pi, rt.icons)} "
-        let _ = f.put_text_clipped(r.x + 2u64, r.y, r.width - 4u64, title, title_style)
-    }
+    // Tiled content occupies the full geometry rect. Separators are painted
+    // once by draw_gap_lines (one cell wide); no card border is nested inside
+    // the allocation, so horizontal/vertical spacing stays identical.
     let inner = pane_inner_rect(w, p)
     draw_term_into(mut f, rt, ci, p.id, inner, active, allow_cursor, theme)
 }
@@ -1529,7 +1525,10 @@ priv fn active_pane_cwd(rt: Runtime, session_id: u64) -> str needs { std.os.Libc
 /// lifecycle) with a slow fallback rather than probing every idle tick.
 priv fn refresh_running_states(mut rt: Runtime) needs { pty.PtySys, std.os.Libc } {
     let now = std.perf.now_ns()
-    if !rt.proc_dirty && rt.proc_checked_ns != 0u64 && now < rt.proc_checked_ns + 500_000_000u64 {
+    // Foreground pgrp probing is a syscall per shell pane. Output chunks set
+    // proc_dirty continuously, so throttle to a 100 ms cadence instead of
+    // walking every pane on every PTY read; the next poll tick catches up.
+    if rt.proc_checked_ns != 0u64 && now < rt.proc_checked_ns + 100_000_000u64 {
         return
     }
     rt.proc_dirty = false
@@ -1731,16 +1730,33 @@ priv fn status_git_text(rt: Runtime) -> str {
     if !rt.config.git_enabled || rt.git_branch.len() == 0u64 {
         return ""
     }
-    if rt.git_dirty {
-        "${rt.git_branch}*"
-    } else {
-        rt.git_branch.clone()
+    let dirty = if rt.git_dirty { lugtty.icons.dirty(rt.icons) } else { "" }
+    "${lugtty.icons.git(rt.icons)} ${rt.git_branch}${dirty}"
+}
+
+priv fn mode_icon_for(rt: Runtime, ci: u64, icons: lugtty.icons.Style) -> str {
+    if rt.conns[ci].menu_open {
+        return lugtty.icons.mode_menu(icons)
+    }
+    match rt.conns[ci].ui {
+        .Lug => lugtty.icons.mode_leader(icons),
+        .Resize => lugtty.icons.mode_resize(icons),
+        .Move => lugtty.icons.mode_move(icons),
+        .Lock => lugtty.icons.mode_lock(icons),
+        .Scroll => lugtty.icons.mode_scroll(icons),
+        .Search => lugtty.icons.mode_search(icons),
+        .Menu => lugtty.icons.mode_menu(icons),
+        .Manager => lugtty.icons.mode_manager(icons),
+        .Notifications => lugtty.icons.mode_notifications(icons),
+        .Prompt => lugtty.icons.mode_prompt(icons),
+        _ => lugtty.icons.mode_normal(icons),
     }
 }
 
 priv fn status_line_for(rt: Runtime, ci: u64, si: u64, cols: u64) -> lugtty.status.Line {
     let model_sess = rt.model.sessions[si]
-    let mode = mode_label(rt.conns[ci].ui, rt.conns[ci].menu_open)
+    let mode_text = mode_label(rt.conns[ci].ui, rt.conns[ci].menu_open)
+    let mode = "${mode_icon_for(rt, ci, rt.icons)} ${mode_text}"
     let git = status_git_text(rt)
     let tabs = Vec.new<lugtty.status.TabInput>()
     let active_wid = model_sess.active_window
@@ -1757,11 +1773,12 @@ priv fn status_line_for(rt: Runtime, ci: u64, si: u64, cols: u64) -> lugtty.stat
         }
         tabs.push(lugtty.status.TabInput { id: wid, label })
     }
-    let procs = session_live_procs(rt, si)
+    let procs_count = session_live_procs(rt, si)
+    let procs = "${lugtty.icons.process(rt.icons)} ${procs_count}"
     let cwd = rt.cwd_display.clone()
     let home = rt.home_dir.clone()
-    let sess_name = model_sess.name.clone()
-    lugtty.status.layout(cols, mode, git, cwd, home, tabs, mut_active, procs, sess_name)
+    let sess_name = "${lugtty.icons.session(rt.icons)} ${model_sess.name}"
+    lugtty.status.layout_procs(cols, mode, git, cwd, home, tabs, mut_active, procs, sess_name)
 }
 
 pub fn status_hit_test(rt: Runtime, si: u64, ci: u64, x: u64, y: u64, cols: u64, rows: u64) -> (u8, u64) {
@@ -2339,12 +2356,7 @@ priv fn build_frame(rt: Runtime, ci: u64) -> lugtty.frame.Frame {
             let active = p.id == w.active_pane
             draw_tiled_pane(mut f, rt, ci, wi, pi, active, allow_cursor, th)
         }
-        // The one-cell gap between cards stays quiet in normal use; Resize
-        // mode highlights the active boundary so keyboard/mouse resizing has
-        // a clear target without cluttering the layout with extra borders.
-        if rt.conns[ci].ui == .Resize {
-            draw_gap_lines(mut f, rt, wi, th)
-        }
+        draw_gap_lines(mut f, rt, wi, th)
         // Floating panes in z-order.
         let done = Vec.new<u64>()
         let float_count = w.floating_count()
@@ -2717,7 +2729,7 @@ priv fn refresh_manager(mut rt: Runtime, ci: u64) needs { std.sys.Env, std.sys.F
         let cur = sess.id == current_sid
         let mark = if cur { "* " } else { "  " }
         let hint = if cur { "current" } else { "switch" }
-        items.push(manager_item(1u8, sess.id, 0u64, "${mark}${sess.name}  #${sess.id}  (${sess.window_ids.len()} tabs)", hint, 0u8))
+        items.push(manager_item(1u8, sess.id, 0u64, "${lugtty.icons.session(rt.icons)} ${mark}${sess.name}  #${sess.id}  (${sess.window_ids.len()} tabs)", hint, 0u8))
         for ti in 0..sess.window_ids.len() {
             let wid = sess.window_ids[ti]
             let wi = match lugtty.server.window_index(rt.model, wid) {
@@ -2728,18 +2740,18 @@ priv fn refresh_manager(mut rt: Runtime, ci: u64) needs { std.sys.Env, std.sys.F
             let active = cur && sess.active_window == wid
             let whint = if active { "active tab" } else { "switch" }
             let wmark = if active { "*" } else { " " }
-            items.push(manager_item(2u8, wid, sess.id, "  ${wmark} ${ti + 1}: ${w.name}  (${w.pane_count()} panes)", whint, 0u8))
+            items.push(manager_item(2u8, wid, sess.id, "  ${lugtty.icons.tab(rt.icons)} ${wmark} ${ti + 1}: ${w.name}  (${w.pane_count()} panes)", whint, 0u8))
             for pi in 0..w.panes.len() {
                 let p = w.panes[pi]
                 let pactive = active && p.id == w.active_pane
                 let pmark = if p.floating {
                     lugtty.icons.floating(rt.icons)
                 } else {
-                    lugtty.icons.tiled(rt.icons)
+                    lugtty.icons.pane(rt.icons)
                 }
                 let kindtxt = if p.floating { "float" } else { "tiled" }
                 let phint = if pactive { "active pane" } else { "focus" }
-                items.push(manager_item(3u8, p.id, wid, "    ${pmark} ${p.title}  [${kindtxt}]", phint, 0u8))
+                items.push(manager_item(3u8, p.id, wid, "    ${pmark} ${pi + 1u64}:${p.title}  [${kindtxt}]", phint, 0u8))
             }
         }
     }
@@ -2748,15 +2760,15 @@ priv fn refresh_manager(mut rt: Runtime, ci: u64) needs { std.sys.Env, std.sys.F
     for f in files {
         items.push(manager_item(4u8, 0u64, 0u64, f, "apply", 0u8))
     }
-    items.push(manager_item(5u8, 0u64, 0u64, "Apply layout path...", "l", 5u8))
-    items.push(manager_item(0u8, 0u64, 0u64, "ACTIONS", "", 0u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "New session", "n", 1u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "New tab", "t", 2u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "Split columns", "p", 3u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "Split rows", "o", 4u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "Rename selected", "r", 7u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "Close selected", "x", 8u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "Detach", "d", 6u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.layout(rt.icons)} Apply layout path...", "l", 5u8))
+    items.push(manager_item(0u8, 0u64, 0u64, "${lugtty.icons.manager(rt.icons)} ACTIONS", "", 0u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.new_item(rt.icons)} New session", "n", 1u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.tab(rt.icons)} New tab", "t", 2u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.split_columns(rt.icons)} Split columns", "p", 3u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.split_rows(rt.icons)} Split rows", "o", 4u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.rename(rt.icons)} Rename selected", "r", 7u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.close(rt.icons)} Close selected", "x", 8u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.detach(rt.icons)} Detach", "d", 6u8))
     rt.conns[ci].manager_items = items
     // Preserve the previously selected item when possible, otherwise focus
     // the current pane so the manager opens on what the user is looking at.
@@ -5066,7 +5078,10 @@ priv fn handle_mouse(mut rt: Runtime, ci: u64, m: lugtty.keys.MouseInput) needs 
         }
         if rt.conns[ci].mouse_drag == 2u8 {
             let split_id = rt.conns[ci].drag_split
-            let _ = rt.model.windows[wi].resize_split_to(split_id, x, y)
+            let res = rt.model.windows[wi].resize_split_to_rebased(split_id, x, y)
+            if res.1 != 0u64 {
+                rt.conns[ci].drag_split = res.1
+            }
             sync_pane_sizes(mut rt)
             rt.needs_render = true
             return
@@ -5779,7 +5794,42 @@ priv fn read_u32_payload(payload: [u8], offset: u64) -> u64 {
     payload[offset].to_u64() + payload[offset + 1].to_u64() * 256u64 + payload[offset + 2].to_u64() * 65536u64 + payload[offset + 3].to_u64() * 16777216u64
 }
 
-priv fn handle_attach_json(mut rt: Runtime, ci: u64, request_id: u64, session_name: str, client_name: str, cols_in: u64, rows_in: u64, create_missing: bool, shell: str) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
+/// Returns true when attaching `target_session` from a client whose terminal
+/// runs inside `origin_session` would nest that session inside itself or
+/// create a containment cycle across active nested attachments.
+/// `origin_session == 0` means the request came from outside Lugtty.
+pub fn attach_origin_blocked(rt: Runtime, target_session: u64, origin_session: u64) -> bool {
+    if origin_session == 0u64 || target_session == 0u64 {
+        return false
+    }
+    if target_session == origin_session {
+        return true
+    }
+    // Edges are origin -> attached session for every active nested attach.
+    // If origin is reachable from target, adding target inside origin closes
+    // a cycle and would feed rendered frames back into the originating pane.
+    let visited = Vec.new<u64>()
+    visited.push(target_session)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..rt.conns.len() {
+            let c = rt.conns[i]
+            if c.kind == KIND_ATTACH && !c.detach_requested && c.origin_session != 0u64 && c.origin_session != c.session_id && visited.contains(c.origin_session) {
+                if c.session_id == origin_session {
+                    return true
+                }
+                if !visited.contains(c.session_id) {
+                    visited.push(c.session_id)
+                    changed = true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn handle_attach_json(mut rt: Runtime, ci: u64, request_id: u64, session_name: str, client_name: str, cols_in: u64, rows_in: u64, create_missing: bool, shell: str, origin_server: str, origin_session_in: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
     let fd = rt.conns[ci].fd
     let target = try {
         lugtty.server.resolve_attach_target(mut rt.model, session_name, create_missing, shell)?
@@ -5789,6 +5839,13 @@ priv fn handle_attach_json(mut rt: Runtime, ci: u64, request_id: u64, session_na
             return
         },
     };
+    // Only trust origin metadata that names this server instance; sessions
+    // from another server/runtime may reuse numeric session ids.
+    let origin_session = if origin_server.len() > 0 && origin_server == rt.instance_id { origin_session_in } else { 0u64 }
+    if attach_origin_blocked(rt, target.session, origin_session) {
+        send_line(fd, lugtty.protocol.encode_error(request_id, .NestedAttach))
+        return
+    }
     rt.had_sessions = true
     rt.empty_since_ns = 0u64
     if target.created {
@@ -5823,6 +5880,7 @@ priv fn handle_attach_json(mut rt: Runtime, ci: u64, request_id: u64, session_na
     rt.conns[ci].kind = KIND_ATTACH
     rt.conns[ci].client_id = client_id
     rt.conns[ci].session_id = session_id
+    rt.conns[ci].origin_session = origin_session
     rt.conns[ci].cols = cols
     rt.conns[ci].rows = rows
     rt.conns[ci].ui = .Normal
@@ -5862,12 +5920,14 @@ priv fn handle_json_line(mut rt: Runtime, ci: u64, line: str) needs { pty.PtySys
         }
     }
     let id = req.id
+    let origin_server = req.origin_server
+    let origin_session = req.origin_session
     match req.command {
         lugtty.protocol.Command.Attach { session, name, cols, rows } => {
-            handle_attach_json(mut rt, ci, id, session, name, cols, rows, false, "")
+            handle_attach_json(mut rt, ci, id, session, name, cols, rows, false, "", origin_server, origin_session)
         },
         lugtty.protocol.Command.AttachOrCreate { session, name, cols, rows, shell } => {
-            handle_attach_json(mut rt, ci, id, session, name, cols, rows, true, shell)
+            handle_attach_json(mut rt, ci, id, session, name, cols, rows, true, shell, origin_server, origin_session)
         },
         other => {
             let result = try {
@@ -6149,6 +6209,7 @@ pub fn runtime_new(move cfg: lugtty.config.Config) -> Runtime needs { std.sys.Po
         lock_raw: -1i32,
         poller,
         token_seq: 10u64,
+        instance_id: "${std.perf.now_ns()}",
         socket_path: "",
         needs_render: false,
         quit: false,
@@ -6278,6 +6339,7 @@ pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sy
         lock_raw,
         poller,
         token_seq: 10u64,
+        instance_id: "${std.os.current_pid()}:${std.perf.now_ns()}",
         socket_path: path.clone(),
         needs_render: false,
         quit: false,

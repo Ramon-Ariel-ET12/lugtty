@@ -143,8 +143,11 @@ priv fn hsv_to_rgb(h: u64, s: u64, v: u64) -> (u8, u8, u8) {
 }
 
 /// Deterministic accent for a pane, derived from the configured theme accent
-/// with a golden-angle hue distribution for adjacent stability and contrast.
-/// Explicit `pane-color` overrides take precedence in order.
+/// with a full-circle golden-angle hue distribution. Using the full 360-step
+/// cycle (instead of a short repeating table) keeps consecutive and nearby
+/// pane ids visibly distinct; ids past one full turn vary value as well so
+/// even id collisions after 360 panes are not identical. Explicit
+/// `pane-color` overrides take precedence in slot order.
 pub fn pane_accent(base: vt.PackedColor, pane_id: u64, overrides: Vec<str>) -> vt.PackedColor {
     let idx = if pane_id > 0u64 { pane_id - 1u64 } else { 0u64 }
     if overrides.len() > 0u64 {
@@ -161,10 +164,18 @@ pub fn pane_accent(base: vt.PackedColor, pane_id: u64, overrides: Vec<str>) -> v
     let rgb = rgb_of(base, (95u8, 215u8, 196u8))
     let hsv = rgb_to_hsv(rgb.0, rgb.1, rgb.2)
     let base_hue = hsv.0
-    let shift = ((idx % 16u64) * 137u64) % 360u64
+    let shift = (idx * 137u64) % 360u64
     let hue = (base_hue + shift) % 360u64
-    let mut_s = if hsv.1 < 80u64 { 110u64 } else if hsv.1 > 170u64 { 165u64 } else { hsv.1 }
-    let mut_v = if hsv.2 < 155u64 { 170u64 } else if hsv.2 > 230u64 { 225u64 } else { hsv.2 }
+    let cycle = idx / 360u64
+    let mut_s = if hsv.1 < 95u64 { 120u64 } else if hsv.1 > 155u64 { 150u64 } else { hsv.1 }
+    let mut_v = if hsv.2 < 165u64 { 180u64 } else if hsv.2 > 215u64 { 215u64 } else { hsv.2 }
+    let mut_v = if cycle == 0u64 {
+        mut_v
+    } else if (cycle % 2u64) == 0u64 {
+        if mut_v + 14u64 > 235u64 { 235u64 } else { mut_v + 14u64 }
+    } else {
+        if mut_v > 175u64 { mut_v - 14u64 } else { 161u64 }
+    }
     let out = hsv_to_rgb(hue, mut_s, mut_v)
     vt.PackedColor.rgb(out.0, out.1, out.2)
 }
