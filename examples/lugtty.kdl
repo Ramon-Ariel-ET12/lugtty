@@ -22,6 +22,7 @@ theme "lug-dark" {                // "lug-dark", "lug-light" or "auto"
     // accent-foreground "#081416"
     // border "#2b3a47"
     // border-active "#5fd7c4"
+    // pane-color "#5fd7c4" "#7aa2f7" "#f2c66d"   // optional deterministic pane accents
     // success "#7ee787"
     // warning "#f2c66d"
     // error "#ff6b81"
@@ -34,7 +35,7 @@ theme "lug-dark" {                // "lug-dark", "lug-light" or "auto"
 }
 
 leader "Alt+Space"                 // opens the visible Leader mode
-leader-timeout 1200                // ms after the first successful Leader action (0 = disabled)
+leader-timeout 1200                // ms after the first successful Leader action (0 = disabled); Leader works from every Lugtty mode without Escape
 tmux-prefix "none"                 // e.g. "C-b" to open Leader mode with Ctrl-b too
 mouse true                         // click, drag, wheel UI + app mouse passthrough
 icons "nerd"                       // "nerd", "ascii" or "auto"; LUGTTY_ICONS overrides
@@ -43,8 +44,9 @@ scrollback 10000
 clipboard "osc52"                  // "osc52", "command" or "off"
 layouts-dir "~/.config/lugtty/layouts"
 
-// Single-line rounded-card status bar (mode · session · tabs · git · running · unread).
-// Includes Nerd Font icons by default; set icons "ascii" above for text tokens.
+// Plain single-line status bar (no card/border/helper):
+// MODE | GIT BRANCH | WORKING DIRECTORY | TABS | RUNNING PROCESSES | SESSION
+// Set status-background true (or status bg=) to paint a background.
 status position="bottom"
 // status position="top"
 // status background=true foreground="#dbe4ee" accent="#5fd7c4"

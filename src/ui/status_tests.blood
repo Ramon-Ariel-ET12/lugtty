@@ -1,0 +1,149 @@
+namespace lugtty.status_tests
+
+priv fn seg_texts(line: lugtty.status.Line) -> str {
+    let parts = Vec.new<str>()
+    for i in 0..line.segments.len() {
+        parts.push(line.segments[i].text.clone())
+    }
+    std.text.join(parts, "|")
+}
+
+priv fn find_kind(line: lugtty.status.Line, kind: u8) -> Option<lugtty.status.Segment> {
+    for i in 0..line.segments.len() {
+        let s = line.segments[i]
+        if s.kind == kind {
+            return .Some(lugtty.status.Segment { x: s.x, width: s.width, kind: s.kind, id: s.id, text: s.text.clone() })
+        }
+    }
+    .None
+}
+
+priv fn seg_text(line: lugtty.status.Line, kind: u8) -> str {
+    match find_kind(line, kind) {
+        .Some(s) => s.text.clone(),
+        .None => "",
+    }
+}
+
+priv fn seg_x(line: lugtty.status.Line, kind: u8) -> u64 {
+    match find_kind(line, kind) {
+        .Some(s) => s.x,
+        .None => 0u64,
+    }
+}
+
+priv fn seg_end(line: lugtty.status.Line, kind: u8) -> u64 {
+    match find_kind(line, kind) {
+        .Some(s) => s.x + s.width,
+        .None => 0u64,
+    }
+}
+
+test "working directory shortens home and preserves tail components" {
+    assert lugtty.status.format_cwd("/home/ada", "/home/ada", 20u64) == "~"
+    assert lugtty.status.format_cwd("/home/ada/projects/app", "/home/ada", 30u64) == "~/projects/app"
+    let long = lugtty.status.format_cwd("/home/ada/Projects/lugtty", "/home/ada", 14u64)
+    assert long == "…/lugtty"
+    assert lugtty.frame.text_width(long) <= 14u64
+    assert lugtty.status.format_cwd("/var/log/lugtty/server", "", 30u64) == "/var/log/lugtty/server"
+    let short = lugtty.status.format_cwd("/var/log/lugtty/server", "", 12u64)
+    assert short == "…/server"
+    assert lugtty.frame.text_width(short) <= 12u64
+    assert short.starts_with("…")
+    let longer = lugtty.status.format_cwd("/var/log/lugtty/server", "", 15u64)
+    assert longer == "…/lugtty/server"
+    assert lugtty.frame.text_width(longer) <= 15u64
+    assert lugtty.frame.text_width(lugtty.status.format_cwd("/home/ada/some/very/deep/path", "/home/ada", 1u64)) <= 1u64
+}
+
+test "status line follows the exact segment order and flexible tabs" {
+    let tabs = Vec.new<lugtty.status.TabInput>()
+    tabs.push(lugtty.status.TabInput { id: 11u64, label: "1:editor" })
+    tabs.push(lugtty.status.TabInput { id: 12u64, label: "2:tests" })
+    tabs.push(lugtty.status.TabInput { id: 13u64, label: "3:server" })
+    let line = lugtty.status.layout(110u64, "NORMAL", "main*", "/home/ada/projects/lugtty", "/home/ada", tabs, 0u64, 4u64, "dev")
+    assert find_kind(line, lugtty.status.KIND_MODE) is .Some(_)
+    assert seg_text(line, lugtty.status.KIND_MODE) == "NORMAL"
+    assert seg_text(line, lugtty.status.KIND_GIT) == "main*"
+    assert seg_text(line, lugtty.status.KIND_CWD) == "~/projects/lugtty"
+    assert seg_text(line, lugtty.status.KIND_PROC) == "4"
+    assert seg_text(line, lugtty.status.KIND_SESSION) == "dev"
+    assert seg_end(line, lugtty.status.KIND_SESSION) == 110u64
+    // Logical order: mode | git | cwd | tabs | processes | session.
+    let texts = seg_texts(line)
+    assert texts.contains("NORMAL| | |main*| | |~/projects/lugtty| | |1:editor|2:tests|3:server| | |4| | |dev")
+    // Tab regions stay inside the flexible middle and do not overlap.
+    let mut_last: u64 = 0u64
+    let mut_tabs = 0u64
+    for i in 0..line.segments.len() {
+        let seg = line.segments[i]
+        assert seg.x + seg.width <= 110u64
+        if seg.kind == lugtty.status.KIND_TAB {
+            mut_tabs += 1u64
+            if mut_last > 0u64 {
+                assert seg.x >= mut_last
+            }
+            mut_last = seg.x + seg.width
+        }
+    }
+    assert mut_tabs == 3u64
+    let tab0 = match find_kind(line, lugtty.status.KIND_TAB) {
+        .Some(v) => v,
+        .None => lugtty.status.Segment { x: 0u64, width: 0u64, kind: 0u8, id: 0u64, text: "" },
+    }
+    let (hk, hid) = lugtty.status.hit(line, tab0.x)
+    assert hk == 3u8 && hid == 11u64
+    assert lugtty.status.hit(line, 0u64).0 == 1u8
+    assert lugtty.status.hit(line, 109u64).0 == 1u8
+}
+
+test "narrow status layouts never overflow and keep active tab accessible" {
+    let tabs = Vec.new<lugtty.status.TabInput>()
+    for i in 0..8u64 {
+        tabs.push(lugtty.status.TabInput { id: 20u64 + i, label: "${i + 1}:workspace-${i}" })
+    }
+    let widths = 1u64..141u64
+    for cols in widths {
+        let line = lugtty.status.layout(cols, "LEADER", "feature/branch*", "/home/ada/projects/lugtty/src/runtime", "/home/ada", tabs, 5u64, 12u64, "dev-session")
+        let mut_has_active = false
+        for i in 0..line.segments.len() {
+            let s = line.segments[i]
+            if s.kind == lugtty.status.KIND_TAB && s.id == 25u64 { mut_has_active = true }
+        }
+        for i in 0..line.segments.len() {
+            let seg = line.segments[i]
+            assert seg.x + seg.width <= cols
+        }
+        if cols >= 20u64 {
+            assert mut_has_active
+        }
+        if cols >= 8u64 {
+            assert find_kind(line, lugtty.status.KIND_MODE) is .Some(_)
+            assert find_kind(line, lugtty.status.KIND_SESSION) is .Some(_)
+        }
+    }
+}
+
+test "tab widths redistribute dynamically for many tabs" {
+    let tabs = Vec.new<lugtty.status.TabInput>()
+    for i in 0..12u64 {
+        tabs.push(lugtty.status.TabInput { id: 40u64 + i, label: "${i + 1}:longtabname-${i}" })
+    }
+    let line = lugtty.status.layout(96u64, "NORMAL", "", "~", "", tabs, 0u64, 0u64, "s")
+    let mut_tab_width: u64 = 0u64
+    let mut_tabs: u64 = 0u64
+    let mut_prev_end: u64 = 0u64
+    for i in 0..line.segments.len() {
+        let s = line.segments[i]
+        if s.kind == lugtty.status.KIND_TAB {
+            mut_tabs += 1u64
+            mut_tab_width += s.width
+            assert s.width >= 4u64
+            if mut_prev_end > 0u64 { assert s.x >= mut_prev_end }
+            mut_prev_end = s.x + s.width
+        }
+        assert s.x + s.width <= 96u64
+    }
+    assert mut_tabs == 12u64
+    assert mut_tab_width > 0u64
+}

@@ -1,0 +1,145 @@
+namespace lugtty.interaction_tests
+
+priv fn pump_once(mut rt: lugtty.runtime.Runtime, ms: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.SleepSys } {
+    let i: u64 = 0u64
+    while i < ms {
+        lugtty.runtime.runtime_pump(mut rt, 20_000_000u64)
+        let _ = std.sys.SleepSys.usleep(5_000i32)
+        i += 1u64
+    }
+}
+
+test "leader key is accessible from every lugtty mode without escape" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nleader-timeout 1200\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        pump_once(mut rt, 2)
+        let ci = lugtty.runtime.runtime_add_loopback_client(mut rt, 1u64, 100u64, 30u64)
+        let modes = [lugtty.runtime.UiMode.Resize, lugtty.runtime.UiMode.Move, lugtty.runtime.UiMode.Scroll, lugtty.runtime.UiMode.Search, lugtty.runtime.UiMode.Menu, lugtty.runtime.UiMode.Manager, lugtty.runtime.UiMode.Notifications, lugtty.runtime.UiMode.Prompt]
+        for m in modes {
+            rt.conns[ci].ui = m
+            rt.conns[ci].menu_open = m == .Menu
+            rt.conns[ci].menu_query = "stale"
+            rt.conns[ci].prompt_text = "stale prompt"
+            rt.conns[ci].manager_error = "stale error"
+            rt.conns[ci].search_query = "stale search"
+            rt.conns[ci].leader_until_ns = 0u64
+            lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8])
+            assert rt.conns[ci].ui == .Lug
+            assert rt.conns[ci].leader_until_ns == 0u64
+            assert !rt.conns[ci].menu_open
+            assert rt.conns[ci].menu_query.len() == 0u64
+            assert rt.conns[ci].prompt_text.len() == 0u64
+            assert rt.conns[ci].manager_error.len() == 0u64
+            assert rt.conns[ci].search_query.len() == 0u64
+            // Leave Leader predictably with an invalid leader key.
+            lugtty.runtime.runtime_inject_input(mut rt, ci, [113u8])
+            assert rt.conns[ci].ui == .Normal
+            assert rt.conns[ci].leader_until_ns == 0u64
+        }
+        // Lock mode keeps its intentional pass-through exit: Leader unlocks
+        // to Normal rather than entering Leader.
+        rt.conns[ci].ui = .Lock
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8])
+        assert rt.conns[ci].ui == .Normal
+        // After global entry, timeout still starts only after a valid action.
+        rt.conns[ci].ui = .Resize
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8])
+        assert rt.conns[ci].ui == .Lug
+        assert rt.conns[ci].leader_until_ns == 0u64
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [108u8])
+        assert rt.conns[ci].ui == .Lug
+        assert rt.conns[ci].leader_until_ns > 0u64
+    }
+}
+
+test "palette searches features, shows shortcuts and executes toggle floating" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nleader-timeout 0\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        pump_once(mut rt, 2)
+        let ci = lugtty.runtime.runtime_add_loopback_client(mut rt, 1u64, 120u64, 36u64)
+        // Open command palette from Leader mode.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8])
+        assert rt.conns[ci].ui == .Lug
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [63u8])
+        assert rt.conns[ci].ui == .Menu
+        assert rt.conns[ci].menu_kind == .Palette
+        assert rt.conns[ci].menu_items.len() > 10u64
+        // Type the search query "floating".
+        let query = [102u8, 108u8, 111u8, 97u8, 116u8, 105u8, 110u8, 103u8]
+        for b in query {
+            lugtty.runtime.runtime_inject_input(mut rt, ci, [b])
+        }
+        assert rt.conns[ci].menu_query == "floating"
+        let items = rt.conns[ci].menu_items
+        assert items.len() >= 8u64
+        let toggle_idx = 999u64
+        let has_move = false
+        let has_resize = false
+        let has_tile = false
+        let has_pin = false
+        let has_modal = false
+        let has_raise = false
+        let has_hide = false
+        for i in 0..items.len() {
+            let it = items[i]
+            if it.action == .PaneToggleFloat {
+                toggle_idx = i
+                assert it.hint.contains("f")
+                assert it.label.contains("floating")
+            }
+            if it.action == .ModeMove { has_move = true; assert it.hint.contains("mode") && it.hint.contains("m") }
+            if it.action == .ModeResize { has_resize = true; assert it.hint.contains("mode") && it.hint.contains("r") }
+            if it.action == .PaneTile { has_tile = true }
+            if it.action == .PanePin { has_pin = true }
+            if it.action == .PaneModal { has_modal = true }
+            if it.action == .PaneRaise { has_raise = true }
+            if it.action == .PaneHide { has_hide = true }
+        }
+        assert toggle_idx != 999u64
+        assert has_move && has_resize && has_tile && has_pin && has_modal && has_raise && has_hide
+        // Execute the toggle action from the palette.
+        rt.conns[ci].menu_selected = toggle_idx
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [13u8])
+        assert !rt.conns[ci].menu_open
+        assert rt.conns[ci].ui == .Normal
+        let w = rt.model.windows[0]
+        let active_pi = match w.pane_index(w.active_pane) { .Some(i) => i, .None => 99u64 }
+        assert w.panes[active_pi].floating
+        // Leader+f is the unified toggle and returns the pane to its layout.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 102u8])
+        pump_once(mut rt, 1)
+        let w2 = rt.model.windows[0]
+        let active_pi2 = match w2.pane_index(w2.active_pane) { .Some(i) => i, .None => 99u64 }
+        assert !w2.panes[active_pi2].floating
+        // Empty-result state for an unmatched search.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8])
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [63u8])
+        for b in [122u8, 122u8, 122u8, 122u8, 122u8, 122u8] {
+            lugtty.runtime.runtime_inject_input(mut rt, ci, [b])
+        }
+        assert rt.conns[ci].menu_items.len() == 0u64
+        // Backspace edits the query and recovers results.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [127u8, 127u8, 127u8, 127u8, 127u8, 127u8])
+        assert rt.conns[ci].menu_items.len() > 0u64
+        // Execute Move mode through the palette.
+        for b in [109u8, 111u8, 118u8, 101u8] {
+            lugtty.runtime.runtime_inject_input(mut rt, ci, [b])
+        }
+        let move_idx = 999u64
+        for i in 0..rt.conns[ci].menu_items.len() {
+            if rt.conns[ci].menu_items[i].action == .ModeMove { move_idx = i }
+        }
+        assert move_idx != 999u64
+        rt.conns[ci].menu_selected = move_idx
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [13u8])
+        assert rt.conns[ci].ui == .Move
+    }
+}

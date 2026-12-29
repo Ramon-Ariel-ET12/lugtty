@@ -1,0 +1,45 @@
+namespace lugtty.colors_tests
+
+test "pane accents are deterministic, distinct for adjacent panes and overrideable" {
+    let base = lugtty.colors.parse("#5fd7c4") ?? vt.PackedColor.rgb(95u8, 215u8, 196u8)
+    let empty = Vec.new<str>()
+    let a1 = lugtty.colors.pane_accent(base, 1u64, empty)
+    let a1b = lugtty.colors.pane_accent(base, 1u64, empty)
+    let a2 = lugtty.colors.pane_accent(base, 2u64, empty)
+    let a3 = lugtty.colors.pane_accent(base, 3u64, empty)
+    let a8 = lugtty.colors.pane_accent(base, 8u64, empty)
+    assert a1 == a1b
+    assert a1 != a2
+    assert a2 != a3
+    assert a1 != a3
+    // Stable identity assignment across layout changes: same pane id same hue.
+    assert a8 == lugtty.colors.pane_accent(base, 8u64, empty)
+    // Generated values remain visibly usable (not near black or white).
+    let lum1 = lugtty.colors.luminance(a1)
+    let lum2 = lugtty.colors.luminance(a2)
+    assert lum1 > 70u64 && lum1 < 230u64
+    assert lum2 > 70u64 && lum2 < 230u64
+    // Explicit override palette wins in order.
+    let overrides = Vec.new<str>()
+    overrides.push("#112233")
+    overrides.push("#445566")
+    assert lugtty.colors.pane_accent(base, 1u64, overrides) == (lugtty.colors.parse("#112233") ?? base)
+    assert lugtty.colors.pane_accent(base, 2u64, overrides) == (lugtty.colors.parse("#445566") ?? base)
+    assert lugtty.colors.pane_accent(base, 3u64, overrides) == (lugtty.colors.parse("#112233") ?? base)
+    // Config parses pane-color entries and rejects invalid colors.
+    let cfg = lugtty.config.parse("theme \"lug-dark\" {\n    pane-color \"#aa0000\" \"#00aa00\"\n}\n")?
+    assert cfg.pane_colors.len() == 2u64
+    assert cfg.pane_colors[0u64] == "#aa0000"
+    assert cfg.pane_colors[1u64] == "#00aa00"
+    assert cfg.summary().contains("theme.pane-colors 2")
+    let bad = try {
+        let p = lugtty.config.parse("theme \"lug-dark\" {\n    pane-color \"nope\"\n}\n")?
+        p.pane_colors.len()
+    } catch {
+        lugtty.config.Error { line, message } => {
+            assert message.contains("invalid color")
+            line
+        }
+    }
+    assert bad == 2u64
+}

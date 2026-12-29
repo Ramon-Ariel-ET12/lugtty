@@ -10,6 +10,7 @@ pub enum Action {
     ModeNormal,
     ModeLug,
     ModeResize,
+    ModeMove,
     ModeScroll,
     ModeSearch,
     ModeLock,
@@ -24,6 +25,7 @@ pub enum Action {
     PaneClose,
     PaneZoom,
     PaneFloat,
+    PaneToggleFloat,
     PaneTile,
     PanePin,
     PaneHide,
@@ -43,6 +45,7 @@ pub enum Action {
     SessionDetach,
     CommandPalette,
     CommandPrompt,
+    NotificationsHistory,
     RenameWindow,
     RenamePane,
     Help,
@@ -55,6 +58,8 @@ pub fn Action.from_name(name: str) -> Option<Action> {
         return .Some(Action.ModeLug)
     } else if name == "mode.resize" {
         return .Some(Action.ModeResize)
+    } else if name == "mode.move" {
+        return .Some(Action.ModeMove)
     } else if name == "mode.scroll" || name == "mode.copy" {
         return .Some(Action.ModeScroll)
     } else if name == "mode.search" {
@@ -83,6 +88,8 @@ pub fn Action.from_name(name: str) -> Option<Action> {
         return .Some(Action.PaneZoom)
     } else if name == "pane.float" {
         return .Some(Action.PaneFloat)
+    } else if name == "pane.toggle-float" || name == "pane.toggle" || name == "pane.float-toggle" {
+        return .Some(Action.PaneToggleFloat)
     } else if name == "pane.tile" {
         return .Some(Action.PaneTile)
     } else if name == "pane.pin" {
@@ -123,6 +130,8 @@ pub fn Action.from_name(name: str) -> Option<Action> {
         return .Some(Action.CommandPalette)
     } else if name == "command.prompt" {
         return .Some(Action.CommandPrompt)
+    } else if name == "notifications" || name == "notifications.history" || name == "notification.history" {
+        return .Some(Action.NotificationsHistory)
     } else if name == "pane.rename" {
         return .Some(Action.RenamePane)
     } else if name == "help" {
@@ -143,12 +152,127 @@ pub fn Action.from_name(name: str) -> Option<Action> {
     .None
 }
 
+/// Central executable command registry. The palette, tests and discovery UI
+/// are built from this table so documented shortcuts cannot drift from the
+/// actions the runtime actually performs.
+/// kind: 1 = direct action, 2 = persistent interaction mode, 3 = context-dependent.
+pub struct CommandInfo {
+    pub action: Action,
+    pub title: str,
+    pub description: str,
+    pub shortcut: str,
+    pub keywords: str,
+    pub kind: u8,
+}
+
+priv fn ci_cmd(action: Action, title: str, description: str, shortcut: str, keywords: str, kind: u8) -> CommandInfo {
+    CommandInfo { action, title: title.clone(), description: description.clone(), shortcut: shortcut.clone(), keywords: keywords.clone(), kind }
+}
+
+pub fn catalog() -> Vec<CommandInfo> {
+    let items = Vec.new<CommandInfo>()
+    // Floating pane discovery (direct toggle, persistent modes, context ops).
+    items.push(ci_cmd(.PaneToggleFloat, "Toggle floating pane", "Float the active pane or return it to its previous tiled layout", "f", "float floating tile tiled pane toggle layout card", 1u8))
+    items.push(ci_cmd(.PaneFloat, "Float active pane in place", "Convert the active tiled pane to a floating pane without replacing its process", "", "float floating pane card new", 1u8))
+    items.push(ci_cmd(.PaneTile, "Return floating pane to tiled layout", "Tile a floating pane back into the layout grid", "", "float floating tile tiled layout return dock pane", 3u8))
+    items.push(ci_cmd(.ModeMove, "Move mode", "Persistent mode: move a floating pane or swap tiled panes with arrows or hjkl", "m", "move floating pane swap tiled arrows hjkl mode", 2u8))
+    items.push(ci_cmd(.ModeResize, "Resize mode", "Persistent mode: resize the focused tiled boundary or floating pane with arrows or hjkl", "r", "resize floating pane boundary split size arrows hjkl mode", 2u8))
+    items.push(ci_cmd(.PaneRaise, "Raise floating pane", "Bring the active floating pane to the front", "o", "raise floating pane z-order focus window", 3u8))
+    items.push(ci_cmd(.PaneHide, "Hide/show floating pane", "Toggle visibility of the active floating pane", "v", "hide show floating pane visibility toggle", 3u8))
+    items.push(ci_cmd(.PanePin, "Pin/unpin floating pane", "Prevent or allow moving and resizing the active floating pane", "p", "pin unpin floating pane lock move resize", 3u8))
+    items.push(ci_cmd(.PaneModal, "Toggle modal floating pane", "Make the active floating pane capture focus until dismissed", "O", "modal floating pane focus capture overlay", 3u8))
+    // Panes and splits.
+    items.push(ci_cmd(.PaneSplitColumns, "Split pane columns", "Split the active pane vertically into left and right cards", "|", "split pane vertical columns right new", 1u8))
+    items.push(ci_cmd(.PaneSplitRows, "Split pane rows", "Split the active pane horizontally into top and bottom cards", "-", "split pane horizontal rows down new", 1u8))
+    items.push(ci_cmd(.PaneFocusLeft, "Focus pane left", "Move focus to the pane to the left", "h", "focus pane left h arrow", 1u8))
+    items.push(ci_cmd(.PaneFocusRight, "Focus pane right", "Move focus to the pane to the right", "l", "focus pane right l arrow", 1u8))
+    items.push(ci_cmd(.PaneFocusUp, "Focus pane up", "Move focus to the pane above", "k", "focus pane up k arrow", 1u8))
+    items.push(ci_cmd(.PaneFocusDown, "Focus pane down", "Move focus to the pane below", "j", "focus pane down j arrow", 1u8))
+    items.push(ci_cmd(.PaneNext, "Focus next pane", "Cycle focus forward through panes", "Tab", "focus next pane cycle switch", 1u8))
+    items.push(ci_cmd(.PanePrev, "Focus previous pane", "Cycle focus backward through panes", "Shift+Tab", "focus previous pane cycle switch", 1u8))
+    items.push(ci_cmd(.PaneZoom, "Toggle pane zoom", "Zoom the active tiled pane to fill the tab", "z", "zoom fullscreen maximize pane", 1u8))
+    items.push(ci_cmd(.PaneClose, "Close pane", "Close the focused pane, its tab or session when it is the last", "x", "close kill pane exit", 1u8))
+    items.push(ci_cmd(.RenamePane, "Rename pane", "Give the focused pane a readable title", "t", "rename pane title label", 1u8))
+    // Tabs.
+    items.push(ci_cmd(.WindowNew, "New tab", "Create a tab with a new shell pane", "n", "new tab window shell create", 1u8))
+    items.push(ci_cmd(.WindowNext, "Next tab", "Switch to the next tab", "", "next tab window switch", 1u8))
+    items.push(ci_cmd(.WindowPrev, "Previous tab", "Switch to the previous tab", "", "previous prev tab window switch", 1u8))
+    items.push(ci_cmd(.WindowClose, "Close tab", "Close the active tab and its panes", "X", "close tab window", 1u8))
+    items.push(ci_cmd(.RenameWindow, "Rename tab", "Give the active tab a readable name", ",", "rename tab window label", 1u8))
+    // Sessions, modes and surfaces.
+    items.push(ci_cmd(.SessionManager, "Open Session Manager", "Manage sessions, tabs, panes and layouts in one overlay", "s", "session manager tabs panes layouts switcher", 1u8))
+    items.push(ci_cmd(.SessionNew, "New session", "Create a new session and attach to it", "", "new session create attach", 1u8))
+    items.push(ci_cmd(.SessionDetach, "Detach from session", "Leave the server running and return to the shell", "d", "detach leave quit session", 1u8))
+    items.push(ci_cmd(.NotificationsHistory, "Notification history", "Open the notification inbox and history", "N", "notifications notification bell history inbox unread", 1u8))
+    items.push(ci_cmd(.ModeScroll, "Scroll mode", "Persistent mode: browse scrollback and select text", "[", "scroll scrollback history copy selection mode", 2u8))
+    items.push(ci_cmd(.ModeSearch, "Search mode", "Search visible rows and scrollback incrementally", "/", "search find history scrollback mode", 2u8))
+    items.push(ci_cmd(.CommandPrompt, "Command prompt", "Run a lugtty command by name", ":", "command prompt run execute cli", 1u8))
+    items.push(ci_cmd(.CommandPalette, "Command palette", "Search all commands and features", "?", "palette command search discover help", 1u8))
+    items.push(ci_cmd(.ModeLock, "Lock keyboard pass-through", "Pass keys directly to the pane; press the leader key to unlock", "L", "lock passthrough keyboard unlock mode", 2u8))
+    items.push(ci_cmd(.Help, "Keybinding help", "Show the interactive keybinding reference", "", "help keys shortcuts bindings reference", 3u8))
+    items
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len() + 1u64
+    for start in 0..limit {
+        let ok = for j in 0..needle.len() {
+            let a = haystack.byte(start + j)
+            let b = needle.byte(j)
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if la != lb {
+                break false
+            }
+        } else { true }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+pub fn filter_catalog(query: str) -> Vec<CommandInfo> {
+    let all = catalog()
+    let out = Vec.new<CommandInfo>()
+    let tokens = query.split(" ")
+    let any_token = false
+    for tok in tokens {
+        if tok.len() > 0u64 { any_token = true }
+    }
+    if !any_token {
+        for item in all {
+            out.push(CommandInfo { action: item.action, title: item.title.clone(), description: item.description.clone(), shortcut: item.shortcut.clone(), keywords: item.keywords.clone(), kind: item.kind })
+        }
+        return out
+    }
+    for item in all {
+        let hay = "${item.title} ${item.description} ${item.keywords} ${item.shortcut}"
+        let matches = for tok in tokens {
+            if tok.len() > 0u64 && !contains_ci(hay, tok) {
+                break false
+            }
+        } else { true }
+        if matches {
+            out.push(CommandInfo { action: item.action, title: item.title.clone(), description: item.description.clone(), shortcut: item.shortcut.clone(), keywords: item.keywords.clone(), kind: item.kind })
+        }
+    }
+    out
+}
+
 pub fn Action.name(a: Action) -> str {
     match a {
         Action.None => "none",
         Action.ModeNormal => "mode.normal",
         Action.ModeLug => "mode.lug",
         Action.ModeResize => "mode.resize",
+        Action.ModeMove => "mode.move",
         Action.ModeScroll => "mode.scroll",
         Action.ModeSearch => "mode.search",
         Action.ModeLock => "mode.lock",
@@ -163,6 +287,7 @@ pub fn Action.name(a: Action) -> str {
         Action.PaneClose => "pane.close",
         Action.PaneZoom => "pane.zoom",
         Action.PaneFloat => "pane.float",
+        Action.PaneToggleFloat => "pane.toggle-float",
         Action.PaneTile => "pane.tile",
         Action.PanePin => "pane.pin",
         Action.PaneHide => "pane.hide",
@@ -182,6 +307,7 @@ pub fn Action.name(a: Action) -> str {
         Action.SessionDetach => "session.detach",
         Action.CommandPalette => "command.palette",
         Action.CommandPrompt => "command.prompt",
+        Action.NotificationsHistory => "notifications.history",
         Action.RenameWindow => "window.rename",
         Action.RenamePane => "pane.rename",
         Action.Help => "help",

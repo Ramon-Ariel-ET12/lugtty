@@ -70,6 +70,7 @@ pub struct Config {
     pub notify_position: str = "top-right",
     pub git_enabled: bool = true,
     pub git_refresh: u64 = 5,
+    pub pane_colors: Vec<str> = Vec.new<str>(),
     pub bindings: Vec<Binding> = Vec.new<Binding>(),
 }
 
@@ -178,6 +179,21 @@ priv fn parse_theme_block(mut cfg: Config, node: lugtty.syntax.Node) fails { Err
             "status-bg" | "status-background-color" => cfg.theme_settings.status_bg = need_color(child, "status-bg")?,
             "status-foreground" => cfg.theme_settings.status_foreground = need_color(child, "status-foreground")?,
             "status-accent" => cfg.theme_settings.status_accent = need_color(child, "status-accent")?,
+            "pane-color" | "pane-colors" => {
+                if child.args.len() == 0u64 {
+                    fail fail_at(child.line, "pane-color requires at least one color")
+                }
+                for ai in 0..child.args.len() {
+                    let value = match child.arg_str(ai) {
+                        .Some(v) => v,
+                        .None => fail fail_at(child.line, "pane-color arguments must be strings"),
+                    }
+                    if !lugtty.colors.valid(value) {
+                        fail fail_at(child.line, "invalid color '$value' for pane-color")
+                    }
+                    cfg.pane_colors.push(value.clone())
+                }
+            }
             "status" => {
                 if child.prop_bool("background") is .Some(v) {
                     cfg.theme_settings.status_background = v
@@ -490,6 +506,7 @@ pub fn Config.summary(cfg: Config) -> str {
     parts.push("notify.position ${cfg.notify_position}")
     if cfg.git_enabled { parts.push("git.enabled true") } else { parts.push("git.enabled false") }
     parts.push("git.refresh ${cfg.git_refresh}s")
+    parts.push("theme.pane-colors ${cfg.pane_colors.len()}")
     parts.push("bindings ${cfg.bindings.len()}")
     std.text.join(parts, "\n")
 }

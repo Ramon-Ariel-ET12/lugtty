@@ -6,9 +6,11 @@ This guide covers the interactive interface, configuration, layouts, and automat
 
 ### Normal mode
 
-Typing goes straight to the focused pane. `Alt+Space` (configurable with `leader`) enters Leader mode. Direct bindings and `tmux-prefix` are optional.
+Typing goes straight to the focused pane. `Alt+Space` (configurable with `leader`) enters Leader mode from every Lugtty-managed mode, without pressing Escape first. Direct bindings and `tmux-prefix` are optional.
 
 ### Leader mode
+
+The configured Leader key is globally reachable from Resize, Move, Scroll, Search, Notifications, Session Manager, Palette, and Prompt. Entering Leader clears stale overlay/query/prompt state and starts without a timeout clock. Locked mode remains an intentional pass-through exception: Leader unlocks to Normal.
 
 Leader mode stays open across multiple actions. Its inactivity timeout starts only after the first successful action, resets on each subsequent action, and returns to Normal mode automatically.
 
@@ -29,8 +31,7 @@ Default Leader bindings:
 | `h` `j` `k` `l` / arrows | Focus pane directionally |
 | `Tab` / `Shift+Tab` | Next / previous pane |
 | `z` | Zoom pane |
-| `f` | Float active pane in place (idempotent if already floating) |
-| `F` | Toggle active pane tiled ↔ floating |
+| `f` | Toggle active pane tiled ↔ floating (repeating restores the previous split side/ratio) |
 | `p` | Pin floating pane |
 | `v` | Hide/show floating pane |
 | `o` | Raise floating pane |
@@ -54,11 +55,11 @@ Default Leader bindings:
 
 ### Resize mode
 
-Persistent until `Esc`/`Enter`. Arrows or `h/j/k/l` resize the focused split or floating pane. The status bar shows `RESIZE`.
+Persistent until `Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` move the selected divider for tiled panes (Left/Up move the divider left/up, Right/Down move it right/down; only the two adjacent regions sharing that boundary change, and the opposite key restores previous geometry when not clamped by minimum sizes) or resize a floating pane. One-cell divider geometry is shared with mouse divider dragging. The status bar shows `RESIZE`.
 
 ### Move mode
 
-Persistent until `Esc`/`Enter`. Arrows or `h/j/k/l` move a focused floating pane (2 columns per horizontal step, 1 row per vertical step) or swap focused tiled panes. Pinned floats report that they are pinned. The status bar shows `MOVE`.
+Persistent until `Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` move a focused floating pane (2 columns per horizontal step, 1 row per vertical step) or swap focused tiled panes. Pinned floats report that they are pinned. The status bar shows `MOVE`.
 
 ### Scroll mode
 
@@ -71,7 +72,7 @@ Enter with `[` in Leader mode, the palette, or mouse wheel scrolling.
 - `/`: switch to Search
 - `Esc`: clear selection or exit and reset scroll
 
-The status bar shows the current history offset and whether a selection is active.
+The status mode indicator shows `SCROLL`; history offset/selection state is retained in the pane/selection model.
 
 ### Search mode
 
@@ -83,7 +84,7 @@ Enter with `/` in Leader mode. Type to search incrementally across visible rows 
 - `Ctrl-U`: clear query
 - `Esc`: exit
 
-Matches are highlighted with `search` and the current match with `search-current`; the status bar shows query and match index (`/needle 2/7`). Search highlighting is isolated to the connection that initiated it.
+Matches are highlighted with `search` and the current match with `search-current`; search highlighting is isolated to the connection that initiated it. The status mode indicator shows `SEARCH`.
 
 ### Locked mode
 
@@ -91,7 +92,7 @@ Use `L` in Leader mode to pass keys through without normal bindings. `Alt+Space`
 
 ## Session Manager
 
-Open with `s` in Leader mode, the command palette, or by clicking the Session Manager icon in the status bar.
+Open with `s` in Leader mode, through the command palette, or by clicking the mode/session segment in the status bar.
 
 The single Session Manager replaces separate tabs/sessions/layouts menus:
 
@@ -108,9 +109,10 @@ Creating a session with an existing or invalid name shows an inline error in the
 
 ## Floating panes
 
-- `f` / `lugtty float` / `pane.float`: float the active pane in place. Repeating on an already floating pane focuses and raises it without creating another pane.
-- `F`: toggle the active pane between tiled and floating.
+- `Leader + f` / `pane.toggle-float`: toggles the active pane between tiled and floating. Repeating returns it to its previous split side and ratio; the pane id, PTY process, scrollback, and contents are preserved.
+- `lugtty float` / `pane.float`: lower-level float-in-place action (idempotent if already floating).
 - `lugtty tile` / `pane.tile`: explicitly return a floating pane to the tiled layout; already tiled panes stay tiled.
+- `Leader + m` enters persistent Move mode; `Leader + r` enters persistent Resize mode.
 - Pin (`p`), hide (`v`), modal (`O`), raise (`o`) are available from Leader mode and the palette.
 - Move a float with Move mode arrows or by dragging its title bar.
 - Resize a float with Resize mode or by dragging its edges/corners.
@@ -118,31 +120,39 @@ Creating a session with an existing or invalid name shows an inline error in the
 - Converting between tiled and floating keeps the same pane id, PTY process, scrollback, and terminal contents.
 - Additional floats can still be created by declarative layouts.
 
+## Command palette
+
+Open with `?` or `Space` in Leader mode. The palette is built from the centralized executable action catalog, so actions and displayed shortcuts stay synchronized.
+
+- Search filters by action title, description, synonyms, and shortcut. Queries such as `float`, `floating`, `move`, `resize`, `pane`, `split`, `session`, and `tab` return the relevant actions.
+- Floating search exposes toggle floating, float-in-place, return to tiled, Move mode, Resize mode, raise, hide/show, pin/unpin, and modal.
+- Entries are labelled `direct`, `mode` (persistent interaction), or `context`; context actions note when a floating pane is required.
+- `Up`/`Down` navigate, `Enter` executes, `Backspace` edits the query, `Ctrl-U` clears it, `Esc` closes; an unmatched query shows a clear empty state.
+
 ## Status bar
 
-One compact row, positioned top or bottom (`status position="bottom"`), or hidden (`hidden`) for zero chrome.
+One plain single-line terminal row, positioned top or bottom (`status position="bottom"`), or hidden (`hidden`) for zero chrome. There is no card, rounded container, decorative background, Leader helper, or redundant icon by default.
 
-From left to right:
+The exact logical order is:
 
-- Mode indicator with icon and label (`NORMAL`, `LEADER`, `RESIZE`, `MOVE`, `SCROLL`, `SEARCH`, `MANAGER`, `NOTIFS`, `PROMPT`, `LOCKED`).
-- Session icon and name.
-- Tabs with icon and index/name; active tab uses the accent color.
-- `+` button to create a new tab.
-- Git icon, branch name (or `@sha` for detached HEAD), and dirty indicator.
-- Context info only in Scroll/Search/Move/Resize modes (offset/selection, query/count, mode hint).
-- Right side: running command count, unread notification count, Session Manager button.
+```text
+<MODE> | <GIT BRANCH> | <WORKING DIRECTORY> | <TABS> | <RUNNING PROCESSES> | <SESSION>
+```
 
-The status bar is drawn as a rounded card strip using the shared card styling and border style. Widths account for display cell width of Nerd Font glyphs, wide characters, and ASCII fallback tokens, preventing overflow/autowrap.
+- Left: current mode label (`NORMAL`, `LEADER`, `RESIZE`, `MOVE`, `SCROLL`, `SEARCH`, `MANAGER`, `NOTIFS`, `PROMPT`, `LOCKED`), Git branch with `*` dirty marker (omitted outside repos or when Git is disabled), and the active pane's working directory. `$HOME` is shortened to `~`; long paths truncate from the front (`…/last/components`) to keep trailing components.
+- Center: tab strip `index:name`, active tab highlighted, occupying the flexible middle region. Widths are distributed dynamically; narrow terminals keep the active tab accessible and clip gracefully.
+- Right: running user-process count and session name.
+- Missing segments drop in priority order on narrow terminals; no segment can overflow the terminal width or trigger autowrap/scrolling. Clicking a tab switches to it; clicking the mode or session segment opens the Session Manager.
 
 ## Notifications
 
-Warnings, errors, and program completions are delivered as internal Neon-Card toasts and stored in history. There is no inline warning/log row and no hint row under the status bar.
+Warnings, errors, and program completions are delivered as internal rounded-card toasts and stored in history. There is no inline warning/log row and no hint row under the status bar.
 
 - Default position: `top-right`; configure `top-right`, `top-left`, `bottom-right`, `bottom-left`.
 - Up to three toasts stack in the configured corner without overlap; they respect the status bar and hide while overlays are open.
 - Click a toast to dismiss it.
 - Auto-dismiss after `notify.duration` seconds (`0` = sticky); expiry marks the notification read.
-- Unread count appears in the status bar; open history with `N` or click the notification indicator.
+- Open history with `N` in Leader mode or through the command palette.
 - History overlay: `j`/`k` navigate, `d`/Delete dismiss, `c` clear all, `Esc` close.
 - Completion reports include command/program name, duration, exit status, session, tab, pane title and id.
 - Filter short commands with `notify.min-duration` (seconds).
@@ -151,10 +161,10 @@ Warnings, errors, and program completions are delivered as internal Neon-Card to
 
 ## Mouse and clipboard
 
-- Click status mode/session/notifications/manager areas and tab labels; click `+` to create a tab.
+- Click the status mode/session segments to open the Session Manager and tab labels to switch tabs.
 - Click a pane to focus it.
 - Drag inside a pane to select; release copies via OSC 52 (`clipboard "osc52"`).
-- Drag tiled dividers to resize splits.
+- Drag tiled dividers to resize splits using the same ratio/minimum-size model as Resize mode.
 - Drag a float title bar to move; drag sides/corners to resize.
 - Wheel scrolls terminal history, or passes through to applications that enable mouse reporting (`1000/1002/1006` modes). Coordinates are translated into the pane's inner grid.
 - Menus, Session Manager, and Notification history capture the pointer while open; clicking outside closes them.
@@ -203,6 +213,7 @@ Theme block keys:
 - Accent and states: `accent`, `accent-foreground`/`accent-fg`, `success`, `warning`, `error`, `info`
 - Selection and search: `selection`, `selection-foreground`/`selection-fg`, `search`, `search-current`
 - Surfaces: `surface`, `card`/`card-background`, `overlay`/`overlay-background`, `menu`/`menu-background`, `notification`/`notification-background`, `shadow`
+- Pane accents: `pane-color` / `pane-colors` takes one or more hex/name colors; without overrides accents are generated deterministically from `accent` and pane id, stable across layout/focus changes and distinct for adjacent panes.
 - Borders: `border`, `border-active`, `border-style` (`rounded`, `square`, `heavy`, `ascii`, `none`)
 - Status: `status-background`, `status-bg`/`status-background-color`, `status-foreground`, `status-accent`
 
@@ -278,7 +289,7 @@ Run `lugtty help` for grouped usage. All commands print readable output; errors 
 
 The server exposes a local NDJSON JSON-RPC 2.0 control plane on the same Unix socket used by clients (`$XDG_RUNTIME_DIR/lugtty/lugtty.sock`, fallback `/tmp/lugtty-$UID/lugtty.sock`). Errors carry stable `kind` strings (`bad_json`, `unknown_method`, `invalid_state`, `not_found`, `invalid_param`, `duplicate_session`, `invalid_session_name`, and others). Every UI action has a corresponding RPC method, including `session.create`, `session.attach-or-create`, `tab.new`, `pane.split`, `pane.float`, `pane.tile`, `pane.capture`, `pane.scroll`, `pane.search`, `pane.select`, `pane.copy`, `layout.apply`, and `notifications.list`.
 
-Session creation is validated and duplicate-checked on the server before any allocation; attach-or-create resolution is atomic, and closing the last pane/tab propagates through session lifecycle and client reattachment.
+Session creation is validated and duplicate-checked on the server before any allocation; attach-or-create resolution is atomic, and closing the last pane/tab propagates through session lifecycle and client reattachment. A process exiting successfully with code 0 closes its pane automatically; failing exits stay visible. Closing the final session detaches clients cleanly and shuts the server down without recreating `main`; deliberate `new` / `attach-or-create` still starts a fresh server and creates its initial session.
 
 ## Current limitations
 

@@ -90,3 +90,88 @@ pub fn parse(text: str) -> Option<vt.PackedColor> {
 pub fn valid(text: str) -> bool {
     parse(text).is_some()
 }
+
+priv fn rgb_of(c: vt.PackedColor, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+    match c.to_color() {
+        vt.Color.Rgb { r, g, b } => (r, g, b),
+        _ => fallback,
+    }
+}
+
+// 0..255 RGB to integer HSV (hue 0..359, sat 0..255, val 0..255).
+priv fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (u64, u64, u64) {
+    let rr = r.to_i64()
+    let gg = g.to_i64()
+    let bb = b.to_i64()
+    let mx = if rr > gg && rr > bb { rr } else if gg > bb { gg } else { bb }
+    let mn = if rr < gg && rr < bb { rr } else if gg < bb { gg } else { bb }
+    let d = mx - mn
+    let mut_h: i64 = 0i64
+    if d > 0i64 {
+        if mx == rr {
+            mut_h = ((gg - bb) * 1000i64) / d
+            mut_h = (mut_h * 60i64) / 1000i64
+        } else if mx == gg {
+            mut_h = 2000i64 + ((bb - rr) * 1000i64) / d
+            mut_h = (mut_h * 60i64) / 1000i64
+        } else {
+            mut_h = 4000i64 + ((rr - gg) * 1000i64) / d
+            mut_h = (mut_h * 60i64) / 1000i64
+        }
+        if mut_h < 0i64 { mut_h += 360i64 }
+    }
+    if mut_h < 0i64 { mut_h = 0i64 }
+    if mut_h >= 360i64 { mut_h = mut_h % 360i64 }
+    let sat: u64 = if mx <= 0i64 { 0u64 } else { ((d * 255i64) / mx).to_u64() }
+    (mut_h.to_u64(), sat, mx.to_u64())
+}
+
+priv fn hsv_to_rgb(h: u64, s: u64, v: u64) -> (u8, u8, u8) {
+    let c = (v * s) / 255u64
+    let hmod = h % 120u64
+    let abs_x = if hmod >= 60u64 { hmod - 60u64 } else { 60u64 - hmod }
+    let x = (c * (60u64 - abs_x)) / 60u64
+    let m = if v > c { v - c } else { 0u64 }
+    let sector = h / 60u64
+    let rp = if sector == 0u64 { c } else if sector == 1u64 { x } else if sector == 2u64 { 0u64 } else if sector == 3u64 { 0u64 } else if sector == 4u64 { x } else { c }
+    let gp = if sector == 0u64 { x } else if sector == 1u64 { c } else if sector == 2u64 { c } else if sector == 3u64 { x } else if sector == 4u64 { 0u64 } else { 0u64 }
+    let bp = if sector == 0u64 { 0u64 } else if sector == 1u64 { 0u64 } else if sector == 2u64 { x } else if sector == 3u64 { c } else if sector == 4u64 { c } else { x }
+    let r = if rp + m > 255u64 { 255u8 } else { (rp + m).to_u8() }
+    let g = if gp + m > 255u64 { 255u8 } else { (gp + m).to_u8() }
+    let b = if bp + m > 255u64 { 255u8 } else { (bp + m).to_u8() }
+    (r, g, b)
+}
+
+/// Deterministic accent for a pane, derived from the configured theme accent
+/// with a golden-angle hue distribution for adjacent stability and contrast.
+/// Explicit `pane-color` overrides take precedence in order.
+pub fn pane_accent(base: vt.PackedColor, pane_id: u64, overrides: Vec<str>) -> vt.PackedColor {
+    let idx = if pane_id > 0u64 { pane_id - 1u64 } else { 0u64 }
+    if overrides.len() > 0u64 {
+        let slot = idx % overrides.len()
+        match parse(overrides[slot]) {
+            .Some(c) => {
+                if !c.is_default() {
+                    return c
+                }
+            },
+            .None => (),
+        }
+    }
+    let rgb = rgb_of(base, (95u8, 215u8, 196u8))
+    let hsv = rgb_to_hsv(rgb.0, rgb.1, rgb.2)
+    let base_hue = hsv.0
+    let shift = ((idx % 16u64) * 137u64) % 360u64
+    let hue = (base_hue + shift) % 360u64
+    let mut_s = if hsv.1 < 80u64 { 110u64 } else if hsv.1 > 170u64 { 165u64 } else { hsv.1 }
+    let mut_v = if hsv.2 < 155u64 { 170u64 } else if hsv.2 > 230u64 { 225u64 } else { hsv.2 }
+    let out = hsv_to_rgb(hue, mut_s, mut_v)
+    vt.PackedColor.rgb(out.0, out.1, out.2)
+}
+
+/// Simple perceived luminance (0..255) used to keep generated accents usable
+/// on both dark and light transparent terminals.
+pub fn luminance(c: vt.PackedColor) -> u64 {
+    let rgb = rgb_of(c, (128u8, 128u8, 128u8))
+    (rgb.0.to_u64() * 299u64 + rgb.1.to_u64() * 587u64 + rgb.2.to_u64() * 114u64) / 1000u64
+}

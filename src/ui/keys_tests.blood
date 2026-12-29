@@ -109,3 +109,66 @@ test "action names cover scroll, search and the unified session manager" {
     assert lugtty.keys.Action.from_name("layout.menu") == .Some(.SessionManager)
     assert lugtty.keys.Action.SessionManager.name() == "session.manager"
 }
+
+test "command catalog discovers floating and major features with real shortcuts" {
+    let floating = lugtty.keys.filter_catalog("floating")
+    assert floating.len() > 0u64
+    let has_toggle = false
+    let has_float = false
+    let has_tile = false
+    let has_move = false
+    let has_resize = false
+    let has_raise = false
+    let has_hide = false
+    let has_pin = false
+    let has_modal = false
+    for i in 0..floating.len() {
+        let it = floating[i]
+        if it.action == .PaneToggleFloat { has_toggle = true; assert it.shortcut == "f" }
+        if it.action == .PaneFloat { has_float = true }
+        if it.action == .PaneTile { has_tile = true }
+        if it.action == .ModeMove { has_move = true; assert it.shortcut == "m" && it.kind == 2u8 }
+        if it.action == .ModeResize { has_resize = true; assert it.shortcut == "r" && it.kind == 2u8 }
+        if it.action == .PaneRaise { has_raise = true }
+        if it.action == .PaneHide { has_hide = true }
+        if it.action == .PanePin { has_pin = true }
+        if it.action == .PaneModal { has_modal = true }
+        assert it.shortcut != "F"
+        assert it.kind >= 1u8 && it.kind <= 3u8
+        assert it.description.len() > 10u64
+    }
+    assert has_toggle && has_float && has_tile && has_move && has_resize
+    assert has_raise && has_hide && has_pin && has_modal
+    // Search synonyms and feature areas return relevant commands.
+    let queries = ["float", "move", "resize", "pane", "split", "session", "tab"]
+    for q in queries {
+        let res = lugtty.keys.filter_catalog(q)
+        assert res.len() > 0u64
+    }
+    let pane_cmds = lugtty.keys.filter_catalog("PANE")
+    assert pane_cmds.len() >= 6u64
+    let split_cmds = lugtty.keys.filter_catalog("split")
+    let saw_split = for i in 0..split_cmds.len() {
+        if split_cmds[i].action == .PaneSplitColumns || split_cmds[i].action == .PaneSplitRows {
+            break true
+        } else { false }
+    } else { false }
+    assert saw_split
+    assert lugtty.keys.filter_catalog("zzzznomatch").len() == 0u64
+    // No duplicate action entries in the catalog.
+    let all = lugtty.keys.catalog()
+    for i in 0..all.len() {
+        for j in i + 1u64..all.len() {
+            assert all[i].action != all[j].action
+        }
+    }
+    // Empty search returns the full catalog.
+    assert lugtty.keys.filter_catalog("").len() == all.len()
+}
+
+test "floating and global-mode actions have names and aliases" {
+    assert lugtty.keys.Action.from_name("pane.toggle-float") == .Some(.PaneToggleFloat)
+    assert lugtty.keys.Action.from_name("mode.move") == .Some(.ModeMove)
+    assert lugtty.keys.Action.from_name("notifications") == .Some(.NotificationsHistory)
+    assert lugtty.keys.Action.PaneToggleFloat.name() == "pane.toggle-float"
+}

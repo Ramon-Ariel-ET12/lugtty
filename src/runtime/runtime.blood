@@ -70,6 +70,7 @@ pub struct Conn {
     pub ui: UiMode,
     pub menu_kind: MenuKind,
     pub menu_open: bool,
+    pub menu_query: str,
     pub menu_selected: u64,
     pub menu_items: Vec<MenuItem>,
     pub prompt_kind: PromptKind,
@@ -166,7 +167,22 @@ pub struct Runtime {
     pub proc_checked_ns: u64,
     pub git_cwd_dirty: bool,
     pub git_cwd_checked_ns: u64,
+    pub cwd_display: str,
+    pub home_dir: str,
+    pub had_sessions: bool,
+    pub empty_since_ns: u64,
 }
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(v) => if v.len() > 0 { v.clone() } else { "" },
+        .None => "",
+    }
+}
+
+// Grace period when the last session disappears: lets a concurrent
+// new-session/attach-or-create request arrive before the server exits.
+pub const EMPTY_SHUTDOWN_GRACE_NS: u64 = 25_000_000u64;
 
 priv fn close_raw(raw: i32) needs { std.os.Libc } {
     if raw < 0 {
@@ -299,6 +315,7 @@ priv fn new_conn(fd: i32, token: u64, cols: u64, rows: u64) -> Conn {
         ui: .Normal,
         menu_kind: .Palette,
         menu_open: false,
+        menu_query: "",
         menu_selected: 0u64,
         menu_items: Vec.new<MenuItem>(),
         prompt_kind: .Command,
@@ -639,8 +656,12 @@ pub fn resolve_shell(cfg: lugtty.config.Config) -> str needs { std.sys.Env } {
 
 priv fn pane_inner_rect(w: lugtty.model.Window, pane: lugtty.model.Pane) -> lugtty.model.Rect {
     let r = w.pane_rect(pane.id) ?? lugtty.model.Rect.empty()
-    // Rounded cards draw a 1-cell border on all four sides; terminals are
-    // inset accordingly, with a compact fallback for tiny tiles.
+    // Tiled panes use the shared one-cell divider grid directly: their PTY
+    // occupies the full allocated rectangle with no per-pane border inset.
+    // Floating panes remain rounded cards with a 1-cell frame.
+    if !pane.floating {
+        return r
+    }
     if r.width >= 4u64 && r.height >= 3u64 {
         return lugtty.model.Rect { x: r.x + 1u64, y: r.y + 1u64, width: r.width - 2u64, height: r.height - 2u64 }
     }
@@ -921,6 +942,77 @@ priv fn process_pane_event(mut rt: Runtime, lpi: u64, ev: vt.Event) needs { pty.
     }
 }
 
+/// Automatically closes a pane whose process exited successfully. Uses the
+/// same model lifecycle as manual pane close, including tab/session closure
+/// and client migration/detach.
+priv fn auto_close_exited_pane(mut rt: Runtime, pane_id: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Env } {
+    let closed = try {
+        lugtty.server.close_pane(mut rt.model, .Some(pane_id))?
+    } catch {
+        err => {
+            let _ = err.message()
+            close_live_pane(mut rt, pane_id)
+            return
+        },
+    }
+    for i in 0..closed.panes.len() {
+        close_live_pane(mut rt, closed.panes[i])
+    }
+    if closed.session_closed {
+        reconcile_closed_session(mut rt, closed.session)
+    }
+    mark_context_dirty(mut rt)
+    sync_pane_sizes(mut rt)
+    rt.needs_render = true
+}
+
+/// Scans for panes whose final exit status is success (0) and closes them.
+/// Failures stay visible so their exit code and screen can be inspected.
+priv fn reap_successful_exits(mut rt: Runtime) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Env } {
+    let ids = Vec.new<u64>()
+    for i in 0..rt.panes.len() {
+        let done = match rt.panes[i].status {
+            .Some(code) => code == 0i64,
+            .None => false,
+        }
+        if done {
+            ids.push(rt.panes[i].pane_id)
+        }
+    }
+    for i in 0..ids.len() {
+        let pid = ids[i]
+        if find_live_index(rt, pid) is .Some(_) {
+            if find_pane_model_index(rt.model, pid) is .Some(_) {
+                auto_close_exited_pane(mut rt, pid)
+            } else {
+                close_live_pane(mut rt, pid)
+            }
+        }
+    }
+}
+
+/// Keeps the server lifecycle synchronized with the session registry. Once a
+/// server has owned a session, an empty registry starts a short grace window
+/// for concurrent creation; if still empty the runtime quits.
+pub fn sync_session_activity(mut rt: Runtime) {
+    if rt.model.sessions.len() > 0 {
+        rt.had_sessions = true
+        rt.empty_since_ns = 0u64
+        return
+    }
+    if !rt.had_sessions {
+        return
+    }
+    let now = std.perf.now_ns()
+    if rt.empty_since_ns == 0u64 {
+        rt.empty_since_ns = now
+        return
+    }
+    if now > rt.empty_since_ns && now - rt.empty_since_ns >= EMPTY_SHUTDOWN_GRACE_NS {
+        rt.quit = true
+    }
+}
+
 priv fn close_live_pane(mut rt: Runtime, pane_id: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
     let pi = match find_live_index(rt, pane_id) {
         .Some(i) => i,
@@ -950,14 +1042,10 @@ priv fn sync_pane_sizes(mut rt: Runtime) needs { pty.PtySys, std.os.Libc } {
             let rows = if inner.height < 1 { 1 } else { inner.height }
             if rt.panes[pi].term.cols() != cols || rt.panes[pi].term.rows() != rows {
                 rt.panes[pi].term.resize(rows, cols)
-            }
-            if rt.panes[pi].alive {
-                let size = pty.WinSize.new(rows.to_u16(), cols.to_u16())
-                let current = match rt.panes[pi].pty.wait_handle() {
-                    .PosixFd(_) => true,
-                    .WindowsPipe(_) => true,
-                }
-                if current {
+                // Keep the PTY window size in lockstep, but issue the ioctl
+                // only when dimensions actually changed (hot resize path).
+                if rt.panes[pi].alive {
+                    let size = pty.WinSize.new(rows.to_u16(), cols.to_u16())
                     try {
                         rt.panes[pi].pty.resize(size)?
                     } catch {
@@ -1101,13 +1189,9 @@ priv fn pane_title_text(w: lugtty.model.Window, pi: u64, icons: lugtty.icons.Sty
         .Some(code) => if code == 0 { " [done]" } else { " [exit ${code}]" },
         .None => "",
     }
-    let marker = if p.floating {
-        lugtty.icons.floating(icons)
-    } else if p.id == w.active_pane {
-        lugtty.icons.tiled(icons)
-    } else {
-        lugtty.icons.pane(icons)
-    }
+    // Grid glyph for tiled pane arrangements; a terminal pane is not the
+    // terminal application icon.
+    let marker = if p.floating { lugtty.icons.floating(icons) } else { lugtty.icons.tiled(icons) }
     "${marker} ${p.title}${extra}"
 }
 
@@ -1211,10 +1295,59 @@ priv fn covered_by_tiled(rt: Runtime, wi: u64, x: u64, y: u64) -> bool {
     false
 }
 
+priv fn tiled_pane_at(rt: Runtime, wi: u64, x: u64, y: u64) -> u64 {
+    let w = rt.model.windows[wi]
+    for pi in 0..w.panes.len() {
+        let p = w.panes[pi]
+        if p.floating || p.hidden {
+            continue
+        }
+        if w.zoomed && p.id != w.active_pane {
+            continue
+        }
+        let r = w.pane_rect(p.id) ?? lugtty.model.Rect.empty()
+        if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
+            return p.id
+        }
+    }
+    0u64
+}
+
+priv fn pane_accent_color(rt: Runtime, theme: lugtty.frame.Theme, pane_id: u64) -> vt.PackedColor {
+    lugtty.colors.pane_accent(theme.accent, pane_id, rt.config.pane_colors)
+}
+
+priv fn draw_divider_cell(mut f: lugtty.frame.Frame, rt: Runtime, wi: u64, x: u64, y: u64, active_pid: u64, theme: lugtty.frame.Theme, active_st: vt.Style, hz: u32, vt_line: u32, cross: u32) {
+    if x >= f.cols || y >= f.rows || covered_by_tiled(rt, wi, x, y) {
+        return
+    }
+    let l = x > 0 && covered_by_tiled(rt, wi, x - 1, y)
+    let r = x + 1 < f.cols && covered_by_tiled(rt, wi, x + 1, y)
+    let u = y > 0 && covered_by_tiled(rt, wi, x, y - 1)
+    let d = y + 1 < f.rows && covered_by_tiled(rt, wi, x, y + 1)
+    let touches_active = (x > 0 && tiled_pane_at(rt, wi, x - 1, y) == active_pid)
+        || (x + 1 < f.cols && tiled_pane_at(rt, wi, x + 1, y) == active_pid)
+        || (y > 0 && tiled_pane_at(rt, wi, x, y - 1) == active_pid)
+        || (y + 1 < f.rows && tiled_pane_at(rt, wi, x, y + 1) == active_pid)
+    let neighbor = if x > 0 { tiled_pane_at(rt, wi, x - 1, y) } else if y > 0 { tiled_pane_at(rt, wi, x, y - 1) } else { 0u64 }
+    let neighbor_color = if neighbor != 0u64 { pane_accent_color(rt, theme, neighbor) } else { theme.border }
+    let st = if touches_active { active_st } else { theme.filled(neighbor_color, theme.bg) }
+    if (l || r) && (u || d) {
+        f.put(x, y, cross, st)
+    } else if l || r {
+        f.put(x, y, vt_line, st)
+    } else if u || d {
+        f.put(x, y, hz, st)
+    }
+}
+
 priv fn draw_gap_lines(mut f: lugtty.frame.Frame, rt: Runtime, wi: u64, theme: lugtty.frame.Theme) {
     let w = rt.model.windows[wi]
-    let area = w.area
-    let st = theme.filled(theme.border, theme.bg)
+    if w.zoomed || w.cells.len() > 256u64 {
+        return
+    }
+    let active_pid = w.active_pane
+    let active_st = theme.filled(theme.border_active, theme.bg)
     let hz: u32 = match theme.border_style {
         .Heavy => 0x2501u32,
         .Ascii => 45u32,
@@ -1233,26 +1366,43 @@ priv fn draw_gap_lines(mut f: lugtty.frame.Frame, rt: Runtime, wi: u64, theme: l
         .None => 32u32,
         _ => 0x253Cu32,
     }
-    let y: u64 = area.y
-    while y < area.y + area.height && y < f.rows {
-        let x: u64 = area.x
-        while x < area.x + area.width && x < f.cols {
-            if !covered_by_tiled(rt, wi, x, y) {
-                let l = x > 0 && covered_by_tiled(rt, wi, x - 1, y)
-                let r = x + 1 < f.cols && covered_by_tiled(rt, wi, x + 1, y)
-                let u = y > 0 && covered_by_tiled(rt, wi, x, y - 1)
-                let d = y + 1 < f.rows && covered_by_tiled(rt, wi, x, y + 1)
-                if (l || r) && (u || d) {
-                    f.put(x, y, cross, st)
-                } else if l || r {
-                    f.put(x, y, vt_line, st)
-                } else if u || d {
-                    f.put(x, y, hz, st)
+    // Paint only divider cells from the split cells themselves instead of
+    // scanning the full terminal area (hot render path).
+    for ci in 0..w.cells.len() {
+        match w.cells[ci].kind {
+            lugtty.model.CellKind.Split { axis, first, second, .. } => {
+                let rect = w.cells[ci].rect
+                let fi = for i in 0..w.cells.len() {
+                    if w.cells[i].id == first { break i }
+                } else { 9999u64 }
+                let si = for i in 0..w.cells.len() {
+                    if w.cells[i].id == second { break i }
+                } else { 9999u64 }
+                if fi >= w.cells.len() || si >= w.cells.len() { continue }
+                let fr = w.cells[fi].rect
+                let sr = w.cells[si].rect
+                if axis == .Columns {
+                    let gx = fr.x + fr.width
+                    if sr.x == gx + 1u64 && sr.width > 0u64 {
+                        let y = rect.y
+                        while y < rect.y + rect.height {
+                            draw_divider_cell(mut f, rt, wi, gx, y, active_pid, theme, active_st, hz, vt_line, cross)
+                            y += 1u64
+                        }
+                    }
+                } else {
+                    let gy = fr.y + fr.height
+                    if sr.y == gy + 1u64 && sr.height > 0u64 {
+                        let x = rect.x
+                        while x < rect.x + rect.width {
+                            draw_divider_cell(mut f, rt, wi, x, gy, active_pid, theme, active_st, hz, vt_line, cross)
+                            x += 1u64
+                        }
+                    }
                 }
             }
-            x += 1
+            _ => (),
         }
-        y += 1
     }
 }
 
@@ -1260,26 +1410,14 @@ priv fn draw_tiled_pane(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, wi: u64
     let w = rt.model.windows[wi]
     let p = w.panes[pi]
     let r = w.pane_rect(p.id) ?? lugtty.model.Rect.empty()
-    if r.width < 2u64 || r.height < 2u64 {
+    if r.width == 0u64 || r.height == 0u64 {
         return
     }
-    let bg = theme.card_bg
+    let bg = if theme.card_bg.is_default() { theme.bg } else { theme.card_bg }
     f.fill(r.x, r.y, r.width, r.height, 32u32, theme.filled(theme.fg, bg))
-    let border_color = if active { theme.border_active } else { theme.border }
-    f.draw_box_kind(r.x, r.y, r.width, r.height, theme.filled(border_color, bg), theme.border_style)
-    if r.width >= 8u64 && r.height >= 2u64 {
-        let hz = border_h_char(theme.border_style)
-        if theme.border_style != .None {
-            f.put(r.x + 1u64, r.y, hz, theme.filled(border_color, bg))
-        }
-        let title_style = if active {
-            lugtty.frame.style_bold(theme.filled(theme.accent, bg))
-        } else {
-            theme.filled(theme.muted, bg)
-        }
-        let title = " ${pane_title_text(w, pi, rt.icons)} "
-        let _ = f.put_text_clipped(r.x + 2u64, r.y, r.width - 4u64, title, title_style)
-    }
+    // Tiled content occupies the full geometry rect. Separators are painted
+    // once by draw_gap_lines (one cell wide); no card border is nested inside
+    // the allocation, so horizontal/vertical spacing stays identical.
     let inner = pane_inner_rect(w, p)
     draw_term_into(mut f, rt, ci, p.id, inner, active, allow_cursor, theme)
 }
@@ -1298,7 +1436,8 @@ priv fn draw_float_pane(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, wi: u64
         f.fill(r.x + 1u64, r.y + 1u64, r.width, r.height, 32u32, theme.filled(theme.fg, theme.shadow))
     }
     let bg = theme.card_bg
-    let border_color = if active || p.modal { theme.border_active } else { theme.border }
+    let accent_color = pane_accent_color(rt, theme, p.id)
+    let border_color = if active || p.modal { theme.border_active } else { accent_color }
     f.fill(r.x, r.y, r.width, r.height, 32u32, theme.filled(theme.fg, bg))
     f.draw_box_kind(r.x, r.y, r.width, r.height, theme.filled(border_color, bg), theme.border_style)
     if r.width >= 8u64 && r.height >= 2u64 {
@@ -1309,7 +1448,7 @@ priv fn draw_float_pane(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, wi: u64
         let title_style = if active || p.modal {
             lugtty.frame.style_bold(theme.filled(theme.accent, bg))
         } else {
-            theme.filled(theme.muted, bg)
+            theme.filled(accent_color, bg)
         }
         let title = " ${pane_title_text(w, pi, rt.icons)} "
         let _ = f.put_text_clipped(r.x + 2u64, r.y, r.width - 4u64, title, title_style)
@@ -1335,59 +1474,6 @@ priv fn mode_label(ui: lugtty.runtime.UiMode, menu_open: bool) -> str {
         .Notifications => "NOTIFS",
         .Prompt => "PROMPT",
     }
-}
-
-priv fn mode_icon(ui: lugtty.runtime.UiMode, icons: lugtty.icons.Style) -> str {
-    match ui {
-        .Normal => lugtty.icons.mode_normal(icons),
-        .Lug => lugtty.icons.mode_leader(icons),
-        .Resize => lugtty.icons.mode_resize(icons),
-        .Move => lugtty.icons.mode_move(icons),
-        .Scroll => lugtty.icons.mode_scroll(icons),
-        .Search => lugtty.icons.mode_search(icons),
-        .Lock => lugtty.icons.mode_lock(icons),
-        .Menu => lugtty.icons.mode_menu(icons),
-        .Manager => lugtty.icons.mode_manager(icons),
-        .Notifications => lugtty.icons.mode_notifications(icons),
-        .Prompt => lugtty.icons.mode_prompt(icons),
-    }
-}
-
-@derive(Copy)
-struct StatusRight {
-    pub start: u64,
-    pub limit: u64,
-    pub proc_x: u64,
-    pub proc_len: u64,
-    pub notif_x: u64,
-    pub notif_len: u64,
-    pub mgr_x: u64,
-    pub mgr_len: u64,
-}
-
-priv fn status_inner_left(cols: u64) -> u64 {
-    if cols >= 8u64 { 2u64 } else { 0u64 }
-}
-
-priv fn status_inner_right(cols: u64) -> u64 {
-    if cols >= 8u64 { cols - 2u64 } else { cols }
-}
-
-priv fn status_mode_text(rt: Runtime, ci: u64) -> str {
-    let ui = rt.conns[ci].ui
-    " ${mode_icon(ui, rt.icons)} ${mode_label(ui, rt.conns[ci].menu_open)} "
-}
-
-priv fn status_session_text(rt: Runtime, si: u64) -> str {
-    " ${lugtty.icons.session(rt.icons)} ${rt.model.sessions[si].name} "
-}
-
-priv fn status_tab_text(ti: u64, name: str, icons: lugtty.icons.Style) -> str {
-    " ${lugtty.icons.tab(icons)} ${ti + 1}:${name} "
-}
-
-priv fn status_manager_label(rt: Runtime) -> str {
-    " ${lugtty.icons.manager(rt.icons)} "
 }
 
 priv fn active_session_for_git(rt: Runtime) -> u64 {
@@ -1529,17 +1615,12 @@ priv fn launch_git_probe(mut rt: Runtime, cwd: str) needs { std.sys.Fs, std.sys.
 /// probe runs only on cwd changes, command completions or the configured refresh
 /// interval; rendering only reads the cached branch/dirty fields.
 priv fn refresh_git_context(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
-    if !rt.config.git_enabled {
-        if rt.git_branch.len() > 0 || rt.git_repo.len() > 0 || rt.git_cwd.len() > 0 {
-            clear_git_state(mut rt)
-            rt.git_cwd = ""
-            rt.git_pending = false
-            rt.needs_render = true
-        }
-        return
-    }
     let sid = active_session_for_git(rt)
     if sid == 0u64 {
+        if rt.cwd_display.len() > 0 {
+            rt.cwd_display = ""
+            rt.needs_render = true
+        }
         clear_git_state(mut rt)
         rt.git_cwd = ""
         rt.git_cwd_dirty = false
@@ -1552,6 +1633,22 @@ priv fn refresh_git_context(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, st
         rt.git_cwd_dirty = false
         rt.git_cwd_checked_ns = now
         let cwd = active_pane_cwd(rt, sid)
+        if cwd != rt.cwd_display {
+            rt.cwd_display = cwd.clone()
+            rt.needs_render = true
+        }
+    }
+    if !rt.config.git_enabled {
+        if rt.git_branch.len() > 0 || rt.git_repo.len() > 0 || rt.git_cwd.len() > 0 {
+            clear_git_state(mut rt)
+            rt.git_cwd = ""
+            rt.git_pending = false
+            rt.needs_render = true
+        }
+        return
+    }
+    if need_cwd {
+        let cwd = rt.cwd_display.clone()
         if cwd != rt.git_cwd {
             let had = rt.git_branch.len() > 0 || rt.git_repo.len() > 0
             rt.git_cwd = cwd.clone()
@@ -1605,98 +1702,46 @@ priv fn session_live_procs(rt: Runtime, si: u64) -> u64 {
     count
 }
 
-priv fn status_git_label(rt: Runtime) -> str {
-    if !rt.config.git_enabled || rt.git_branch.len() == 0 {
+priv fn status_git_text(rt: Runtime) -> str {
+    if !rt.config.git_enabled || rt.git_branch.len() == 0u64 {
         return ""
     }
-    let dirty = if rt.git_dirty { " ${lugtty.icons.dirty(rt.icons)}" } else { "" }
-    " ${lugtty.icons.git(rt.icons)} ${rt.git_branch}${dirty} "
-}
-
-priv fn status_proc_label(rt: Runtime, si: u64, cols: u64) -> str {
-    if cols < 56u64 {
-        return ""
-    }
-    " ${lugtty.icons.process(rt.icons)} ${session_live_procs(rt, si)} "
-}
-
-priv fn status_notif_label(rt: Runtime) -> str {
-    let unread = unread_notifications(rt)
-    if unread > 0u64 {
-        " ${lugtty.icons.bell(rt.icons)} ${unread} "
+    if rt.git_dirty {
+        "${rt.git_branch}*"
     } else {
-        ""
+        rt.git_branch.clone()
     }
 }
 
-priv fn status_right(rt: Runtime, si: u64, cols: u64) -> StatusRight {
-    let start = status_inner_left(cols)
-    let right_edge = status_inner_right(cols)
-    let mgr_label = status_manager_label(rt)
-    let mgr_w = lugtty.frame.text_width(mgr_label)
-    let mgr_len = if mgr_w + 4u64 < right_edge { mgr_w } else { 0u64 }
-    let mgr_x = if mgr_len > 0u64 { right_edge - mgr_len } else { right_edge }
-    let cursor = mgr_x
-    let notif_label = status_notif_label(rt)
-    let notif_w = lugtty.frame.text_width(notif_label)
-    let notif_len = if notif_w > 0u64 && cursor > start + notif_w + 20u64 { notif_w } else { 0u64 }
-    let notif_x = cursor - notif_len
-    let cursor2 = notif_x
-    let proc_label = status_proc_label(rt, si, cols)
-    let proc_w = lugtty.frame.text_width(proc_label)
-    let proc_len = if proc_w > 0u64 && cursor2 > start + proc_w + 18u64 { proc_w } else { 0u64 }
-    let proc_x = cursor2 - proc_len
-    let mut_limit = cursor2 - proc_len
-    if mut_limit < start {
-        mut_limit = start
-    }
-    StatusRight { start, limit: mut_limit, proc_x, proc_len, notif_x, notif_len, mgr_x, mgr_len }
-}
-
-priv fn status_pane_info(rt: Runtime, ci: u64, si: u64) -> str {
-    let ui = rt.conns[ci].ui
-    if ui == .Move {
-        return "arrows move/tile · Esc exit"
-    }
-    if ui == .Resize {
-        return "arrows resize · Esc exit"
-    }
-    if ui == .Lug {
-        return "leader key · Esc exit"
-    }
-    if ui == .Search {
-        let count = rt.conns[ci].search_matches.len()
-        let idx = if count > 0 { rt.conns[ci].search_index + 1u64 } else { 0u64 }
-        if rt.conns[ci].search_query.len() == 0 {
-            return "search"
+priv fn status_line_for(rt: Runtime, ci: u64, si: u64, cols: u64) -> lugtty.status.Line {
+    let model_sess = rt.model.sessions[si]
+    let mode = mode_label(rt.conns[ci].ui, rt.conns[ci].menu_open)
+    let git = status_git_text(rt)
+    let tabs = Vec.new<lugtty.status.TabInput>()
+    let active_wid = model_sess.active_window
+    let mut_active: u64 = 0u64
+    for ti in 0..model_sess.window_ids.len() {
+        let wid = model_sess.window_ids[ti]
+        let wname = match lugtty.server.window_index(rt.model, wid) {
+            .Some(wi) => rt.model.windows[wi].name.clone(),
+            .None => "?",
         }
-        return "/${rt.conns[ci].search_query}  ${idx}/${count}"
-    }
-    if ui == .Scroll {
-        let pid = active_pane_id(rt, rt.model.sessions[si].id) ?? 0u64
-        if pid != 0u64 && find_live_index(rt, pid) is .Some(lpi) {
-            let off = rt.panes[lpi].term.viewport_offset()
-            let sb = rt.panes[lpi].term.scrollback_len()
-            if rt.conns[ci].selection_active {
-                return "scroll ${off}/${sb} · selection"
-            }
-            return "scroll ${off}/${sb}"
+        let label = "${ti + 1}:${wname}"
+        if wid == active_wid {
+            mut_active = ti
         }
-        return "scroll"
+        tabs.push(lugtty.status.TabInput { id: wid, label })
     }
-    match active_window_index(rt, rt.model.sessions[si].id) {
-        .Some(wi) => {
-            let w = rt.model.windows[wi]
-            let _ = w
-            ""
-        },
-        .None => "",
-    }
+    let procs = session_live_procs(rt, si)
+    let cwd = rt.cwd_display.clone()
+    let home = rt.home_dir.clone()
+    let sess_name = model_sess.name.clone()
+    lugtty.status.layout(cols, mode, git, cwd, home, tabs, mut_active, procs, sess_name)
 }
 
 pub fn status_hit_test(rt: Runtime, si: u64, ci: u64, x: u64, y: u64, cols: u64, rows: u64) -> (u8, u64) {
     let sr = status_rows(rt.config)
-    if sr == 0u64 || rows < sr || rt.model.sessions.len() == 0 {
+    if sr == 0u64 || rows < sr || rt.model.sessions.len() == 0u64 {
         return (0u8, 0u64)
     }
     let top = rt.config.status_position == "top"
@@ -1704,81 +1749,8 @@ pub fn status_hit_test(rt: Runtime, si: u64, ci: u64, x: u64, y: u64, cols: u64,
     if y != main_y {
         return (0u8, 0u64)
     }
-    let right = status_right(rt, si, cols)
-    if x >= right.mgr_x && x < right.mgr_x + right.mgr_len {
-        return (5u8, 0u64)
-    }
-    if right.notif_len > 0u64 && x >= right.notif_x && x < right.notif_x + right.notif_len {
-        return (6u8, 0u64)
-    }
-    if right.proc_len > 0u64 && x >= right.proc_x && x < right.proc_x + right.proc_len {
-        return (0u8, 0u64)
-    }
-    let limit = right.limit
-    if x >= limit || x < right.start {
-        return (0u8, 0u64)
-    }
-    let mut_x: u64 = right.start
-    let mode = status_mode_text(rt, ci)
-    let mode_w = lugtty.frame.text_width(mode)
-    let mode_end = if mut_x + mode_w < limit { mut_x + mode_w } else { limit }
-    if x < mode_end {
-        return (1u8, 0u64)
-    }
-    mut_x += mode_w
-    if mut_x < limit { mut_x += 1u64 }
-    let sess = status_session_text(rt, si)
-    let sess_w = lugtty.frame.text_width(sess)
-    let sess_end = if mut_x + sess_w < limit { mut_x + sess_w } else { limit }
-    if x >= mut_x && x < sess_end {
-        return (2u8, rt.model.sessions[si].id)
-    }
-    mut_x += sess_w
-    if mut_x < limit { mut_x += 1u64 }
-    for ti in 0..rt.model.sessions[si].window_ids.len() {
-        if mut_x >= limit {
-            break
-        }
-        let wid = rt.model.sessions[si].window_ids[ti]
-        let wname = match lugtty.server.window_index(rt.model, wid) {
-            .Some(wi) => rt.model.windows[wi].name.clone(),
-            .None => "?",
-        }
-        let label = status_tab_text(ti, wname, rt.icons)
-        let lw = lugtty.frame.text_width(label)
-        let end = if mut_x + lw < limit { mut_x + lw } else { limit }
-        if x >= mut_x && x < end {
-            return (3u8, wid)
-        }
-        mut_x += lw
-    }
-    if mut_x < limit {
-        let end = if mut_x + 3u64 < limit { mut_x + 3u64 } else { limit }
-        if x >= mut_x && x < end {
-            return (4u8, 0u64)
-        }
-    }
-    (0u8, 0u64)
-}
-
-priv fn status_corner_left(kind: lugtty.frame.BorderStyle) -> u32 {
-    match kind {
-        .Rounded => 0x256Du32,
-        .Square => 0x250Cu32,
-        .Heavy => 0x250Fu32,
-        .Ascii => 43u32,
-        .None => 32u32,
-    }
-}
-
-priv fn status_corner_right(kind: lugtty.frame.BorderStyle) -> u32 {
-    match kind {
-        .Rounded => 0x256Eu32,
-        .Square => 0x2510u32,
-        .Heavy => 0x2513u32,
-        .Ascii => 43u32,
-        .None => 32u32,
-    }
+    let line = status_line_for(rt, ci, si, cols)
+    lugtty.status.hit(line, x)
 }
 
 priv fn draw_status_bar(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, si: u64, theme: lugtty.frame.Theme) {
@@ -1794,115 +1766,42 @@ priv fn draw_status_bar(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, si: u64
     let main_fg = theme.status_fg
     let status_accent = theme.status_accent
     let main_style = theme.filled(main_fg, main_bg)
-    f.fill(0, main_y, cols, 1, 32u32, main_style)
-    // Single-row rounded card: corner caps and end rails share the same
-    // border style and semantic accent as every other card.
-    if cols >= 8u64 {
-        let border_style = theme.filled(status_accent, main_bg)
-        let hz = border_h_char(theme.border_style)
-        f.put(0, main_y, status_corner_left(theme.border_style), border_style)
-        f.put(1, main_y, hz, border_style)
-        f.put(cols - 2u64, main_y, hz, border_style)
-        f.put(cols - 1u64, main_y, status_corner_right(theme.border_style), border_style)
-    }
-    let right = status_right(rt, si, cols)
-    let start = right.start
-    let limit = if right.limit < cols { right.limit } else { cols }
-    let sep_style = theme.filled(theme.border, main_bg)
-    let accent_style = lugtty.frame.style_bold(theme.filled(status_accent, main_bg))
+    // Plain single terminal row: no card, border, corners or background unless
+    // status background was explicitly configured.
+    f.fill(0u64, main_y, cols, 1u64, 32u32, main_style)
+    let line = status_line_for(rt, ci, si, cols)
+    let sep_style = theme.filled(theme.muted, main_bg)
     let fg_style = theme.filled(main_fg, main_bg)
     let muted_style = theme.filled(theme.muted, main_bg)
-    let sep_ch: u32 = if theme.border_style == .Ascii { 124u32 } else { 0x2502u32 }
-    let mut_x: u64 = start
-    // Mode card.
-    let mode = status_mode_text(rt, ci)
-    let mode_w = lugtty.frame.text_width(mode)
-    let mode_color = if rt.conns[ci].ui == .Lock {
+    let active_tab_style = lugtty.frame.style_bold(theme.filled(status_accent, main_bg))
+    let active_wid = rt.model.sessions[si].active_window
+    let mode_color = if rt.conns[ci].ui == .Lock || rt.conns[ci].ui == .Move || rt.conns[ci].ui == .Resize {
         theme.warning
     } else if rt.conns[ci].ui == .Search || rt.conns[ci].ui == .Scroll {
         theme.info
-    } else if rt.conns[ci].ui == .Move || rt.conns[ci].ui == .Resize {
-        theme.warning
     } else {
         status_accent
     }
-    if mut_x < limit {
-        let _ = f.put_text_clipped(mut_x, main_y, limit - mut_x, mode, lugtty.frame.style_bold(theme.filled(mode_color, main_bg)))
-    }
-    mut_x += mode_w
-    if mut_x < limit {
-        f.put(mut_x, main_y, sep_ch, sep_style)
-        mut_x += 1u64
-    }
-    // Session card.
-    let sess = status_session_text(rt, si)
-    let sess_w = lugtty.frame.text_width(sess)
-    if mut_x < limit {
-        let _ = f.put_text_clipped(mut_x, main_y, limit - mut_x, sess, lugtty.frame.style_bold(fg_style))
-    }
-    mut_x += sess_w
-    if mut_x < limit {
-        f.put(mut_x, main_y, sep_ch, sep_style)
-        mut_x += 1u64
-    }
-    // Tabs.
-    let active_wid = rt.model.sessions[si].active_window
-    for ti in 0..rt.model.sessions[si].window_ids.len() {
-        if mut_x >= limit {
-            break
+    let mode_style = lugtty.frame.style_bold(theme.filled(mode_color, main_bg))
+    for i in 0..line.segments.len() {
+        let seg = line.segments[i]
+        if seg.width == 0u64 || seg.x >= cols {
+            continue
         }
-        let wid = rt.model.sessions[si].window_ids[ti]
-        let wname = match lugtty.server.window_index(rt.model, wid) {
-            .Some(wi) => rt.model.windows[wi].name.clone(),
-            .None => "?",
+        let w = if seg.x + seg.width > cols { cols - seg.x } else { seg.width }
+        let st = match seg.kind {
+            lugtty.status.KIND_MODE => mode_style,
+            lugtty.status.KIND_GIT => fg_style,
+            lugtty.status.KIND_CWD => theme.filled(theme.secondary, main_bg),
+            lugtty.status.KIND_TAB => {
+                if seg.id == active_wid { active_tab_style } else { muted_style }
+            },
+            lugtty.status.KIND_PROC => theme.filled(theme.secondary, main_bg),
+            lugtty.status.KIND_SESSION => lugtty.frame.style_bold(fg_style),
+            lugtty.status.KIND_SEP => sep_style,
+            _ => fg_style,
         }
-        let label = status_tab_text(ti, wname, rt.icons)
-        let label_w = lugtty.frame.text_width(label)
-        if wid == active_wid {
-            let _ = f.put_text_clipped(mut_x, main_y, limit - mut_x, label, accent_style)
-        } else {
-            let _ = f.put_text_clipped(mut_x, main_y, limit - mut_x, label, muted_style)
-        }
-        mut_x += label_w
-    }
-    if mut_x < limit {
-        let _ = f.put_text_clipped(mut_x, main_y, limit - mut_x, " + ", muted_style)
-        mut_x += 3u64
-    }
-    let git_label = status_git_label(rt)
-    let git_w = lugtty.frame.text_width(git_label)
-    if git_w > 0u64 && mut_x < limit {
-        f.put(mut_x, main_y, sep_ch, sep_style)
-        mut_x += 1u64
-        let _ = f.put_text_clipped(mut_x, main_y, limit - mut_x, git_label, fg_style)
-        mut_x += git_w
-    }
-    if mut_x < limit {
-        f.put(mut_x, main_y, sep_ch, sep_style)
-        mut_x += 1u64
-    }
-    // Mode context: search/scroll positions plus persistent Move/Resize hints.
-    let info = status_pane_info(rt, ci, si)
-    let info_w = lugtty.frame.text_width(info)
-    if mut_x < limit && info_w > 0u64 {
-        let info_style = if rt.conns[ci].ui == .Search || rt.conns[ci].ui == .Scroll {
-            lugtty.frame.style_bold(theme.filled(theme.info, main_bg))
-        } else if rt.conns[ci].ui == .Move || rt.conns[ci].ui == .Resize {
-            lugtty.frame.style_bold(theme.filled(theme.warning, main_bg))
-        } else {
-            fg_style
-        }
-        let _ = f.put_text_clipped(mut_x, main_y, limit - mut_x, " ${info}", info_style)
-    }
-    // Right cards: processes, unread notifications, Session Manager.
-    if right.proc_len > 0u64 {
-        let _ = f.put_text_clipped(right.proc_x, main_y, right.proc_len, status_proc_label(rt, si, cols), muted_style)
-    }
-    if right.notif_len > 0u64 {
-        let _ = f.put_text_clipped(right.notif_x, main_y, right.notif_len, status_notif_label(rt), lugtty.frame.style_bold(theme.filled(theme.warning, main_bg)))
-    }
-    if right.mgr_len > 0u64 {
-        let _ = f.put_text_clipped(right.mgr_x, main_y, right.mgr_len, status_manager_label(rt), accent_style)
+        let _ = f.put_text_clipped(seg.x, main_y, w, seg.text, st)
     }
 }
 
@@ -2147,7 +2046,7 @@ priv fn draw_manager(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, theme: lug
     }
     let summary = " ${ns} session(s) · ${mut_nt} tab(s) · ${mut_np} pane(s) "
     let summary_w = lugtty.frame.text_width(summary)
-    draw_panel(mut f, r, " ${lugtty.icons.manager(rt.icons)} Session Manager ", theme.accent, theme)
+    draw_panel(mut f, r, " Session Manager ", theme.accent, theme)
     if box_w > 48u64 && summary_w + 24u64 < box_w {
         let sx = bx + box_w - 2u64 - summary_w
         let _ = f.put_text_clipped(sx, by, summary_w, summary, theme.filled(theme.muted, bg))
@@ -2241,7 +2140,7 @@ priv fn draw_notifications_history(mut f: lugtty.frame.Frame, rt: Runtime, ci: u
     let box_w = r.width
     let box_h = r.height
     let bg = theme.overlay_bg
-    draw_panel(mut f, r, " ${lugtty.icons.bell(rt.icons)} Notifications ", theme.accent, theme)
+    draw_panel(mut f, r, " Notifications ", theme.accent, theme)
     let badge = " ${count} total · ${unread_notifications(rt)} unread "
     let badge_w = lugtty.frame.text_width(badge)
     if box_w > 56u64 && badge_w + 24u64 < box_w {
@@ -2304,15 +2203,32 @@ priv fn draw_overlays(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, theme: lu
     let cols = f.cols
     let rows = f.rows
     if rt.conns[ci].menu_open {
-        let r = overlay_box(cols, rows, rt.conns[ci].menu_items.len())
+        let palette = rt.conns[ci].menu_kind == .Palette
+        let extra: u64 = if palette { 1u64 } else { 0u64 }
+        let r = overlay_box(cols, rows, rt.conns[ci].menu_items.len() + extra)
         let bx = r.x
         let by = r.y
         let box_w = r.width
         let box_h = r.height
         if box_w >= 8 && box_h >= 4 {
-            draw_panel(mut f, r, " ${lugtty.icons.mode_menu(rt.icons)} ${menu_title(rt.conns[ci].menu_kind)} ", theme.accent, theme)
-            let visible_rows = if box_h >= 5u64 { box_h - 4u64 } else { 1u64 }
+            let base_title = menu_title(rt.conns[ci].menu_kind)
+            let title = if palette && rt.conns[ci].menu_query.len() > 0u64 {
+                " ${base_title}  ·  ${rt.conns[ci].menu_query} "
+            } else {
+                " ${base_title} "
+            }
+            draw_panel(mut f, r, title, theme.accent, theme)
+            let visible_rows = if palette && box_h >= 6u64 {
+                box_h - 5u64
+            } else if box_h >= 5u64 {
+                box_h - 4u64
+            } else {
+                1u64
+            }
             let sel = rt.conns[ci].menu_selected
+            if rt.conns[ci].menu_items.len() == 0u64 && palette {
+                let _ = f.put_text_clipped(bx + 3, by + 2, box_w - 6, "No matching commands", theme.filled(theme.muted, theme.overlay_bg))
+            }
             let start = if sel >= visible_rows { sel - visible_rows + 1u64 } else { 0u64 }
             let row_i: u64 = 0
             while row_i < visible_rows && start + row_i < rt.conns[ci].menu_items.len() {
@@ -2322,8 +2238,13 @@ priv fn draw_overlays(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, theme: lu
                 row_i += 1
             }
             let foot_y = by + box_h - 2
+            if palette && box_h >= 6u64 {
+                let desc = if sel < rt.conns[ci].menu_items.len() { rt.conns[ci].menu_items[sel].text.clone() } else { "" }
+                let _ = f.put_text_clipped(bx + 2, by + box_h - 3, box_w - 4, desc, theme.filled(theme.secondary, theme.overlay_bg))
+            }
             if box_h >= 5u64 {
-                let _ = f.put_text_clipped(bx + 2, foot_y, box_w - 4, "j/k move   Enter select   Esc close", theme.filled(theme.muted, theme.overlay_bg))
+                let help_txt = if palette { "type to search   ↑↓ select   Enter run   Esc close" } else { "j/k move   Enter select   Esc close" }
+                let _ = f.put_text_clipped(bx + 2, foot_y, box_w - 4, help_txt, theme.filled(theme.muted, theme.overlay_bg))
             }
         }
     }
@@ -2340,12 +2261,12 @@ priv fn draw_overlays(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, theme: lu
             let by = r.y
             let box_w = r.width
             let box_h = r.height
-            draw_panel(mut f, r, " ${lugtty.icons.mode_prompt(rt.icons)} ${prompt_title(rt.conns[ci].prompt_kind)} ", theme.accent, theme)
+            draw_panel(mut f, r, " ${prompt_title(rt.conns[ci].prompt_kind)} ", theme.accent, theme)
             let input_y = if box_h >= 5 { by + 2 } else { by + 1 }
             let bg = theme.overlay_bg
             let input_style = theme.filled(theme.fg, bg)
             let text = rt.conns[ci].prompt_text.clone()
-            let x2 = f.put_text_clipped(bx + 2, input_y, box_w - 4, "${lugtty.icons.selection_arrow(rt.icons)} ", lugtty.frame.style_bold(theme.filled(theme.accent, bg)))
+            let x2 = f.put_text_clipped(bx + 2, input_y, box_w - 4, "> ", lugtty.frame.style_bold(theme.filled(theme.accent, bg)))
             let x3 = f.put_text_clipped(x2, input_y, bx + box_w - 2 - x2, text, input_style)
             if x3 < bx + box_w - 2 {
                 f.ensure_cursor(x3, input_y)
@@ -2393,6 +2314,7 @@ priv fn build_frame(rt: Runtime, ci: u64) -> lugtty.frame.Frame {
             let active = p.id == w.active_pane
             draw_tiled_pane(mut f, rt, ci, wi, pi, active, allow_cursor, th)
         }
+        draw_gap_lines(mut f, rt, wi, th)
         // Floating panes in z-order.
         let done = Vec.new<u64>()
         let float_count = w.floating_count()
@@ -2610,48 +2532,72 @@ priv fn item(label: str, hint: str, kind: u8, action: lugtty.keys.Action, arg: u
     MenuItem { label: label.clone(), hint: hint.clone(), kind, action, arg, text: text.clone() }
 }
 
-priv fn open_menu(mut rt: Runtime, ci: u64, kind: lugtty.runtime.MenuKind) {
+priv fn refresh_palette(mut rt: Runtime, ci: u64) {
+    let filtered = lugtty.keys.filter_catalog(rt.conns[ci].menu_query)
+    // Context: if the active pane is floating, context-dependent float actions
+    // are available now; otherwise they are still discoverable and labelled.
+    let floating = match active_window_index(rt, rt.conns[ci].session_id) {
+        .Some(wi_any) => if rt.model.windows[wi_any].active_pane != 0u64 {
+            match rt.model.windows[wi_any].pane_index(rt.model.windows[wi_any].active_pane) {
+                .Some(pi) => rt.model.windows[wi_any].panes[pi].floating,
+                .None => false,
+            }
+        } else { false },
+        .None => false,
+    }
     let items = Vec.new<MenuItem>()
+    for info in filtered {
+        let kind_label = if info.kind == 2u8 {
+            "mode"
+        } else if info.kind == 3u8 {
+            "context"
+        } else {
+            "direct"
+        }
+        let needs_float = info.kind == 3u8 && !floating
+        let hint = if info.shortcut.len() > 0u64 && needs_float {
+            "${kind_label} · ${info.shortcut} · needs float"
+        } else if info.shortcut.len() > 0u64 {
+            "${kind_label} · ${info.shortcut}"
+        } else if needs_float {
+            "${kind_label} · needs float"
+        } else {
+            kind_label
+        }
+        items.push(item(info.title, hint, 0u8, info.action, 0u64, info.description))
+    }
+    rt.conns[ci].menu_items = items
+    if rt.conns[ci].menu_selected >= rt.conns[ci].menu_items.len() {
+        rt.conns[ci].menu_selected = 0u64
+    }
+}
+
+priv fn open_menu(mut rt: Runtime, ci: u64, kind: lugtty.runtime.MenuKind) {
+    rt.conns[ci].menu_kind = kind
+    rt.conns[ci].menu_query = ""
     if kind == .Palette {
-        items.push(item("Session manager", "s", 0u8, .SessionManager, 0u64, ""))
-        items.push(item("Notifications", "N", 3u8, .None, 0u64, ""))
-        items.push(item("Split columns", "|", 0u8, .PaneSplitColumns, 0u64, ""))
-        items.push(item("Split rows", "-", 0u8, .PaneSplitRows, 0u64, ""))
-        items.push(item("New tab", "n", 0u8, .WindowNew, 0u64, ""))
-        items.push(item("New session", "", 0u8, .SessionNew, 0u64, ""))
-        items.push(item("Resize mode", "r", 0u8, .ModeResize, 0u64, ""))
-        items.push(item("Scroll mode", "[", 0u8, .ModeScroll, 0u64, ""))
-        items.push(item("Search mode", "/", 0u8, .ModeSearch, 0u64, ""))
-        items.push(item("Float pane", "f", 0u8, .PaneFloat, 0u64, ""))
-        items.push(item("Toggle tile/float", "F", 0u8, .PaneTile, 0u64, ""))
-        items.push(item("Zoom pane", "z", 0u8, .PaneZoom, 0u64, ""))
-        items.push(item("Close pane", "x", 0u8, .PaneClose, 0u64, ""))
-        items.push(item("Close tab", "X", 0u8, .WindowClose, 0u64, ""))
-        items.push(item("Rename tab", ",", 0u8, .RenameWindow, 0u64, ""))
-        items.push(item("Rename pane", "t", 0u8, .RenamePane, 0u64, ""))
-        items.push(item("Command prompt", ":", 0u8, .CommandPrompt, 0u64, ""))
-        items.push(item("Detach", "d", 0u8, .SessionDetach, 0u64, ""))
+        refresh_palette(mut rt, ci)
     } else {
-        items.push(item("Alt+Space", "open/exit Lug mode", 0u8, .None, 0u64, ""))
+        let items = Vec.new<MenuItem>()
+        items.push(item("Alt+Space", "enter/leave Leader mode", 0u8, .None, 0u64, ""))
         items.push(item("| / -", "split columns / rows", 0u8, .None, 0u64, ""))
-        items.push(item("h/j/k/l or arrows", "focus pane", 0u8, .None, 0u64, ""))
+        items.push(item("h/j/k/l or arrows", "focus pane directionally", 0u8, .None, 0u64, ""))
         items.push(item("Tab / Shift+Tab", "next / previous pane", 0u8, .None, 0u64, ""))
         items.push(item("z", "zoom / unzoom pane", 0u8, .None, 0u64, ""))
         items.push(item("x / X", "close pane / close tab", 0u8, .None, 0u64, ""))
-        items.push(item("r / m", "resize / move mode", 0u8, .None, 0u64, ""))
-        items.push(item("f / F", "new float / tile-float", 0u8, .None, 0u64, ""))
+        items.push(item("r / m", "resize mode / move mode", 0u8, .None, 0u64, ""))
+        items.push(item("f", "toggle active pane floating/tiled", 0u8, .None, 0u64, ""))
         items.push(item("p / v / O / o", "pin / hide / modal / raise float", 0u8, .None, 0u64, ""))
         items.push(item("[ / /", "scroll mode / search mode", 0u8, .None, 0u64, ""))
         items.push(item("v / y in scroll", "select text / copy selection", 0u8, .None, 0u64, ""))
         items.push(item("n / ,", "new tab / rename tab", 0u8, .None, 0u64, ""))
         items.push(item("s", "session manager", 0u8, .None, 0u64, ""))
         items.push(item("N", "notification history", 0u8, .None, 0u64, ""))
-        items.push(item(": / ?", "command / help", 0u8, .None, 0u64, ""))
-        items.push(item("L", "lock keyboard passthrough", 0u8, .None, 0u64, ""))
+        items.push(item(": / ?", "command prompt / command palette", 0u8, .None, 0u64, ""))
+        items.push(item("L", "lock keyboard passthrough (Leader unlocks)", 0u8, .None, 0u64, ""))
         items.push(item("mouse", "click tabs/panes, drag select/resize, wheel scroll", 0u8, .None, 0u64, ""))
+        rt.conns[ci].menu_items = items
     }
-    rt.conns[ci].menu_kind = kind
-    rt.conns[ci].menu_items = items
     rt.conns[ci].menu_selected = 0u64
     rt.conns[ci].menu_open = true
     rt.conns[ci].ui = .Menu
@@ -2724,11 +2670,11 @@ priv fn refresh_manager(mut rt: Runtime, ci: u64) needs { std.sys.Env, std.sys.F
     } else { "" }
     let items = Vec.new<ManagerItem>()
     let current_sid = rt.conns[ci].session_id
-    items.push(manager_item(0u8, 0u64, 0u64, "${lugtty.icons.session(rt.icons)} SESSIONS", "", 0u8))
+    items.push(manager_item(0u8, 0u64, 0u64, "SESSIONS", "", 0u8))
     for si in 0..rt.model.sessions.len() {
         let sess = rt.model.sessions[si]
         let cur = sess.id == current_sid
-        let mark = if cur { "${lugtty.icons.selection_arrow(rt.icons)} " } else { "  " }
+        let mark = if cur { "* " } else { "  " }
         let hint = if cur { "current" } else { "switch" }
         items.push(manager_item(1u8, sess.id, 0u64, "${mark}${sess.name}  #${sess.id}  (${sess.window_ids.len()} tabs)", hint, 0u8))
         for ti in 0..sess.window_ids.len() {
@@ -2740,17 +2686,15 @@ priv fn refresh_manager(mut rt: Runtime, ci: u64) needs { std.sys.Env, std.sys.F
             let w = rt.model.windows[wi]
             let active = cur && sess.active_window == wid
             let whint = if active { "active tab" } else { "switch" }
-            let wmark = if active { lugtty.icons.selection_arrow(rt.icons) } else { " " }
+            let wmark = if active { "*" } else { " " }
             items.push(manager_item(2u8, wid, sess.id, "  ${wmark} ${ti + 1}: ${w.name}  (${w.pane_count()} panes)", whint, 0u8))
             for pi in 0..w.panes.len() {
                 let p = w.panes[pi]
                 let pactive = active && p.id == w.active_pane
-                let pmark = if pactive {
-                    lugtty.icons.tiled(rt.icons)
-                } else if p.floating {
+                let pmark = if p.floating {
                     lugtty.icons.floating(rt.icons)
                 } else {
-                    lugtty.icons.pane(rt.icons)
+                    lugtty.icons.tiled(rt.icons)
                 }
                 let kindtxt = if p.floating { "float" } else { "tiled" }
                 let phint = if pactive { "active pane" } else { "focus" }
@@ -2764,14 +2708,14 @@ priv fn refresh_manager(mut rt: Runtime, ci: u64) needs { std.sys.Env, std.sys.F
         items.push(manager_item(4u8, 0u64, 0u64, f, "apply", 0u8))
     }
     items.push(manager_item(5u8, 0u64, 0u64, "Apply layout path...", "l", 5u8))
-    items.push(manager_item(0u8, 0u64, 0u64, "${lugtty.icons.manager(rt.icons)} ACTIONS", "", 0u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.new_item(rt.icons)} New session", "n", 1u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.new_item(rt.icons)} New tab", "t", 2u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.split_columns(rt.icons)} Split columns", "p", 3u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.split_rows(rt.icons)} Split rows", "o", 4u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.rename(rt.icons)} Rename selected", "r", 7u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.close(rt.icons)} Close selected", "x", 8u8))
-    items.push(manager_item(5u8, 0u64, 0u64, "${lugtty.icons.detach(rt.icons)} Detach", "d", 6u8))
+    items.push(manager_item(0u8, 0u64, 0u64, "ACTIONS", "", 0u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "New session", "n", 1u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "New tab", "t", 2u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "Split columns", "p", 3u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "Split rows", "o", 4u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "Rename selected", "r", 7u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "Close selected", "x", 8u8))
+    items.push(manager_item(5u8, 0u64, 0u64, "Detach", "d", 6u8))
     rt.conns[ci].manager_items = items
     // Preserve the previously selected item when possible, otherwise focus
     // the current pane so the manager opens on what the user is looking at.
@@ -3067,6 +3011,8 @@ priv fn create_session_named_live(mut rt: Runtime, ci: u64, name: str, shell: st
     let error = ""
     try {
         let created = lugtty.server.create_session_shell(mut rt.model, name, ".", shell)?
+        rt.had_sessions = true
+        rt.empty_since_ns = 0u64
         let _ = spawn_live_pane(mut rt, created.pane)
         resize_session_layout(mut rt, created.session, cols, rows)
         switch_client_session(mut rt, ci, created.session)
@@ -3110,53 +3056,58 @@ priv fn reconcile_closed_session(mut rt: Runtime, closed_sid: u64) needs { pty.P
         }
     } else { false }
     if !any_attached {
+        mark_context_dirty(mut rt)
+        rt.needs_render = true
         return
     }
-    let target_sid: u64 = if rt.model.sessions.len() > 0 {
-        rt.model.sessions[0].id
-    } else {
-        let created = try {
-            lugtty.server.create_session_shell(mut rt.model, "main", ".", "")?
-        } catch {
-            err => {
-                let _ = err.message()
-                return
-            },
-        };
-        let _ = spawn_live_pane(mut rt, created.pane)
-        created.session
-    }
-    for i in 0..rt.conns.len() {
-        if rt.conns[i].kind == KIND_ATTACH && rt.conns[i].session_id == closed_sid && !rt.conns[i].detach_requested {
-            let cols = rt.conns[i].cols
-            let rows = rt.conns[i].rows
-            let cname = "client"
-            let old_client = rt.conns[i].client_id
-            if old_client != 0 {
-                try {
-                    let _ = lugtty.server.detach_client(mut rt.model, old_client)?
+    // When other sessions exist, migrate attached clients to the first one.
+    // When the registry is empty, detach cleanly instead of recreating main:
+    // the server will shut down after the empty-registry grace tick.
+    if rt.model.sessions.len() > 0 {
+        let target_sid = rt.model.sessions[0].id
+        for i in 0..rt.conns.len() {
+            if rt.conns[i].kind == KIND_ATTACH && rt.conns[i].session_id == closed_sid && !rt.conns[i].detach_requested {
+                let cols = rt.conns[i].cols
+                let rows = rt.conns[i].rows
+                let cname = "client"
+                let old_client = rt.conns[i].client_id
+                if old_client != 0 {
+                    try {
+                        let _ = lugtty.server.detach_client(mut rt.model, old_client)?
+                    } catch {
+                        lugtty.server.Error.NotFound => (),
+                        err => { let _ = err.message() },
+                    }
+                }
+                let new_client = try {
+                    lugtty.server.attach_client(mut rt.model, cname, target_sid, cols, rows)?
                 } catch {
-                    lugtty.server.Error.NotFound => (),
-                    err => { let _ = err.message() },
+                    err => {
+                        rt.conns[i].detach_requested = true
+                        let _ = err.message()
+                        continue
+                    }
                 }
+                rt.conns[i].client_id = new_client
+                rt.conns[i].session_id = target_sid
+                rt.conns[i].ui = .Normal
+                rt.conns[i].menu_open = false
+                rt.conns[i].leader_until_ns = 0u64
+                rt.conns[i].prev_rows.clear()
+                rt.conns[i].force_render = true
+                clear_view_state(mut rt, i)
+                resize_session_layout(mut rt, target_sid, cols, rows)
             }
-            let new_client = try {
-                lugtty.server.attach_client(mut rt.model, cname, target_sid, cols, rows)?
-            } catch {
-                err => {
-                    set_message(mut rt, i, err.message())
-                    continue
-                }
+        }
+    } else {
+        for i in 0..rt.conns.len() {
+            if rt.conns[i].kind == KIND_ATTACH && !rt.conns[i].detach_requested {
+                rt.conns[i].detach_requested = true
+                rt.conns[i].force_render = false
+                rt.conns[i].ui = .Normal
+                rt.conns[i].menu_open = false
+                rt.conns[i].leader_until_ns = 0u64
             }
-            rt.conns[i].client_id = new_client
-            rt.conns[i].session_id = target_sid
-            rt.conns[i].ui = .Normal
-            rt.conns[i].menu_open = false
-            rt.conns[i].prev_rows.clear()
-            rt.conns[i].force_render = true
-            clear_view_state(mut rt, i)
-            resize_session_layout(mut rt, target_sid, cols, rows)
-            set_message(mut rt, i, "session closed; switched to another session")
         }
     }
     mark_context_dirty(mut rt)
@@ -3300,6 +3251,13 @@ priv fn perform_action(mut rt: Runtime, ci: u64, action: lugtty.keys.Action) nee
         .ModeResize => {
             rt.conns[ci].ui = .Resize
             rt.conns[ci].menu_open = false
+            rt.conns[ci].leader_until_ns = 0u64
+            rt.needs_render = true
+        },
+        .ModeMove => {
+            rt.conns[ci].ui = .Move
+            rt.conns[ci].menu_open = false
+            rt.conns[ci].leader_until_ns = 0u64
             rt.needs_render = true
         },
         .ModeLock => {
@@ -3393,6 +3351,20 @@ priv fn perform_action(mut rt: Runtime, ci: u64, action: lugtty.keys.Action) nee
             sync_pane_sizes(mut rt)
             rt.needs_render = true
         },
+        .PaneToggleFloat => {
+            let pid = match active {
+                .Some(p) => p,
+                .None => return,
+            };
+            try {
+                let _ = lugtty.server.toggle_float(mut rt.model, .Some(pid))?
+            } catch {
+                err => set_message(mut rt, ci, err.message()),
+            };
+            resize_session_layout(mut rt, session_id, cols, rows)
+            sync_pane_sizes(mut rt)
+            rt.needs_render = true
+        },
         .PaneTile => {
             let pid = match active {
                 .Some(p) => p,
@@ -3409,18 +3381,9 @@ priv fn perform_action(mut rt: Runtime, ci: u64, action: lugtty.keys.Action) nee
                     err => set_message(mut rt, ci, err.message()),
                 };
                 resize_session_layout(mut rt, session_id, cols, rows)
-            } else {
-                // Explicit toggle (`F`): turn the active tiled pane into a
-                // floating one while preserving its process and screen.
-                try {
-                    let _ = lugtty.server.toggle_float(mut rt.model, .Some(pid))?
-                } catch {
-                    err => set_message(mut rt, ci, err.message()),
-                };
-                resize_session_layout(mut rt, session_id, cols, rows)
+                sync_pane_sizes(mut rt)
+                rt.needs_render = true
             }
-            sync_pane_sizes(mut rt)
-            rt.needs_render = true
         },
         .PanePin => {
             if active is .Some(pid) && find_pane_model_index(rt.model, pid) is .Some((wi, pi)) {
@@ -3518,6 +3481,7 @@ priv fn perform_action(mut rt: Runtime, ci: u64, action: lugtty.keys.Action) nee
         .CommandPalette => open_menu(mut rt, ci, .Palette),
         .Help => open_menu(mut rt, ci, .Help),
         .CommandPrompt => open_prompt(mut rt, ci, .Command, ""),
+        .NotificationsHistory => open_notifications(mut rt, ci),
         .RenameWindow => open_prompt(mut rt, ci, .RenameWindow, ""),
         .RenamePane => open_prompt(mut rt, ci, .RenamePane, ""),
         .SessionNew => {
@@ -3538,19 +3502,12 @@ priv fn select_menu_item(mut rt: Runtime, ci: u64) needs { pty.PtySys, std.os.Li
     if idx >= rt.conns[ci].menu_items.len() {
         return
     }
-    let kind = rt.conns[ci].menu_items[idx].kind
     let action = rt.conns[ci].menu_items[idx].action
-    let arg = rt.conns[ci].menu_items[idx].arg
-    let text = rt.conns[ci].menu_items[idx].text.clone()
+    let _ = rt.conns[ci].menu_items[idx].kind
+    let _ = rt.conns[ci].menu_items[idx].arg
     rt.conns[ci].menu_open = false
     rt.conns[ci].ui = .Normal
-    if kind == 1u8 {
-        switch_client_session(mut rt, ci, arg)
-    } else if kind == 2u8 {
-        open_prompt(mut rt, ci, .Command, text)
-    } else if kind == 3u8 {
-        open_notifications(mut rt, ci)
-    } else if action != .None {
+    if action != .None {
         perform_action(mut rt, ci, action)
     }
     rt.needs_render = true
@@ -3970,8 +3927,20 @@ priv fn arm_leader_timeout(mut rt: Runtime, ci: u64) {
 }
 
 priv fn enter_leader_mode(mut rt: Runtime, ci: u64) {
-    rt.conns[ci].ui = .Lug
+    let prev = rt.conns[ci].ui
+    let session_id = rt.conns[ci].session_id
+    // Safely transition from any Lugtty-owned mode without leaving stale
+    // search highlighting, viewport offsets, prompt text or overlay flags.
+    if prev == .Scroll || prev == .Search {
+        reset_active_pane_scroll(mut rt, session_id)
+    }
+    clear_view_state(mut rt, ci)
     rt.conns[ci].menu_open = false
+    rt.conns[ci].menu_query = ""
+    rt.conns[ci].prompt_text = ""
+    rt.conns[ci].prompt_return_manager = false
+    rt.conns[ci].manager_error = ""
+    rt.conns[ci].ui = .Lug
     // Leader mode starts without a clock; the first successful keybinding
     // action arms the inactivity timeout. Escape or an invalid sequence exits.
     rt.conns[ci].leader_until_ns = 0u64
@@ -4030,23 +3999,18 @@ priv fn handle_lug_key(mut rt: Runtime, ci: u64, key: lugtty.keys.Key) needs { p
         .Text(122) => perform_action(mut rt, ci, .PaneZoom),
         .Text(120) => perform_action(mut rt, ci, .PaneClose),
         .Text(88) => perform_action(mut rt, ci, .WindowClose),
-        .Text(102) => perform_action(mut rt, ci, .PaneFloat),
-        .Text(70) => perform_action(mut rt, ci, .PaneTile),
+        .Text(102) => perform_action(mut rt, ci, .PaneToggleFloat),
         .Text(112) => perform_action(mut rt, ci, .PanePin),
         .Text(118) => perform_action(mut rt, ci, .PaneHide),
         .Text(111) => perform_action(mut rt, ci, .PaneRaise),
         .Text(79) => perform_action(mut rt, ci, .PaneModal),
         .Text(114) => perform_action(mut rt, ci, .ModeResize),
-        .Text(109) => {
-            rt.conns[ci].ui = .Move
-            rt.conns[ci].menu_open = false
-            rt.needs_render = true
-        },
+        .Text(109) => perform_action(mut rt, ci, .ModeMove),
         .Text(110) => perform_action(mut rt, ci, .WindowNew),
         .Text(44) => perform_action(mut rt, ci, .RenameWindow),
         .Text(116) => perform_action(mut rt, ci, .RenamePane),
         .Text(115) => perform_action(mut rt, ci, .SessionManager),
-        .Text(78) => open_notifications(mut rt, ci),
+        .Text(78) => perform_action(mut rt, ci, .NotificationsHistory),
         .Text(91) => perform_action(mut rt, ci, .ModeScroll),
         .Text(47) => perform_action(mut rt, ci, .ModeSearch),
         .Text(100) => perform_action(mut rt, ci, .SessionDetach),
@@ -4165,9 +4129,62 @@ priv fn menu_step(mut rt: Runtime, ci: u64) -> bool needs { pty.PtySys, std.os.L
     }
     consume_pending(mut rt, ci, pk.used)
     let count = rt.conns[ci].menu_items.len()
+    if rt.conns[ci].menu_kind == .Palette {
+        match pk.key {
+            .Escape => close_menu(mut rt, ci),
+            .Up | .Ctrl(112) => {
+                if count > 0u64 {
+                    if rt.conns[ci].menu_selected == 0u64 {
+                        rt.conns[ci].menu_selected = count - 1u64
+                    } else {
+                        rt.conns[ci].menu_selected -= 1u64
+                    }
+                    rt.needs_render = true
+                }
+            },
+            .Down | .Ctrl(110) | .Tab => {
+                if count > 0u64 {
+                    if rt.conns[ci].menu_selected + 1u64 >= count {
+                        rt.conns[ci].menu_selected = 0u64
+                    } else {
+                        rt.conns[ci].menu_selected += 1u64
+                    }
+                    rt.needs_render = true
+                }
+            },
+            .Enter => select_menu_item(mut rt, ci),
+            .Backspace => {
+                let q = rt.conns[ci].menu_query.clone()
+                if q.len() > 0u64 {
+                    rt.conns[ci].menu_query = q[0..q.len() - 1u64].clone()
+                    rt.conns[ci].menu_selected = 0u64
+                    refresh_palette(mut rt, ci)
+                    rt.needs_render = true
+                }
+            },
+            .Ctrl(117) => {
+                rt.conns[ci].menu_query = ""
+                rt.conns[ci].menu_selected = 0u64
+                refresh_palette(mut rt, ci)
+                rt.needs_render = true
+            },
+            .Text(b) => {
+                if b >= 32u8 && b < 127u8 && rt.conns[ci].menu_query.len() < 96u64 {
+                    let tmp = std.bytes.Bytes.new()
+                    tmp.push_byte(b)
+                    let s = tmp.to_str() ?? ""
+                    rt.conns[ci].menu_query = "${rt.conns[ci].menu_query}${s}"
+                    rt.conns[ci].menu_selected = 0u64
+                    refresh_palette(mut rt, ci)
+                    rt.needs_render = true
+                }
+            },
+            _ => (),
+        }
+        return true
+    }
     match pk.key {
-        .Escape => close_menu(mut rt, ci),
-        .Text(113) => close_menu(mut rt, ci),
+        .Escape | .Text(113) => close_menu(mut rt, ci),
         .Up | .Text(107) => {
             if count > 0 {
                 if rt.conns[ci].menu_selected == 0 {
@@ -4779,12 +4796,20 @@ priv fn handle_mouse(mut rt: Runtime, ci: u64, m: lugtty.keys.MouseInput) needs 
         if !is_press {
             return
         }
-        let r = overlay_box(cols, rows, rt.conns[ci].menu_items.len())
+        let palette = rt.conns[ci].menu_kind == .Palette
+        let extra: u64 = if palette { 1u64 } else { 0u64 }
+        let r = overlay_box(cols, rows, rt.conns[ci].menu_items.len() + extra)
         if x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height {
             close_menu(mut rt, ci)
             return
         }
-        let visible_rows = if r.height > 4 { r.height - 4 } else { 1u64 }
+        let visible_rows = if palette && r.height >= 6u64 {
+            r.height - 5u64
+        } else if r.height > 4u64 {
+            r.height - 4u64
+        } else {
+            1u64
+        }
         if y >= r.y + 2 && y < r.y + 2 + visible_rows {
             let row_i = y - (r.y + 2)
             let sel = rt.conns[ci].menu_selected
@@ -5178,6 +5203,21 @@ priv fn process_conn_input(mut rt: Runtime, ci: u64) needs { pty.PtySys, std.os.
             continue
         }
         let mode = rt.conns[ci].ui
+        // The configured Leader key is globally reachable from every Lugtty-
+        // managed mode without first pressing Escape. Lock mode deliberately
+        // keeps its pass-through contract (Leader unlocks to Normal).
+        if mode != .Normal && mode != .Lock {
+            let leader = rt.km.match_leader(rt.conns[ci].key_pending.view_of())
+            if leader is .Some(used) {
+                consume_pending(mut rt, ci, used)
+                enter_leader_mode(mut rt, ci)
+                progress = true
+                continue
+            }
+            if lugtty.keys.is_partial_prefix(rt.conns[ci].key_pending.view_of(), rt.km.leader_seq) {
+                break
+            }
+        }
         if mode == .Normal {
             let r = normal_step(mut rt, ci)
             if r == 0u8 {
@@ -5342,6 +5382,8 @@ pub fn runtime_dispatch(mut rt: Runtime, command: lugtty.protocol.Command) -> st
         lugtty.protocol.Command.SessionList => lugtty.server.session_list_json(rt.model),
         lugtty.protocol.Command.SessionCreate { name, cwd, shell } => {
             let created = try { lugtty.server.create_session_shell(mut rt.model, name, cwd, shell)? } catch { err => fail lugtty.server.map_error(err) }
+            rt.had_sessions = true
+            rt.empty_since_ns = 0u64
             let _ = spawn_live_pane(mut rt, created.pane)
             sync_pane_sizes(mut rt)
             rt.needs_render = true
@@ -5352,11 +5394,8 @@ pub fn runtime_dispatch(mut rt: Runtime, command: lugtty.protocol.Command) -> st
             for i in 0..removed.panes.len() {
                 close_live_pane(mut rt, removed.panes[i])
             }
-            for ci in 0..rt.conns.len() {
-                if rt.conns[ci].kind == KIND_ATTACH && rt.conns[ci].session_id == removed.session {
-                    rt.conns[ci].detach_requested = true
-                }
-            }
+            reconcile_closed_session(mut rt, removed.session)
+            mark_context_dirty(mut rt)
             rt.needs_render = true
             "{\"session\":${removed.session}}"
         },
@@ -5695,6 +5734,8 @@ priv fn handle_attach_json(mut rt: Runtime, ci: u64, request_id: u64, session_na
             return
         },
     };
+    rt.had_sessions = true
+    rt.empty_since_ns = 0u64
     if target.created {
         let _ = spawn_live_pane(mut rt, target.pane);
     }
@@ -5980,7 +6021,15 @@ priv fn cleanup_detached_conns(mut rt: Runtime) needs { pty.PtySys, std.os.Libc,
 
 priv fn runtime_shutdown(move rt: Runtime) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
     for i in 0..rt.conns.len() {
+        if rt.conns[i].kind == KIND_ATTACH && rt.conns[i].fd >= 0 {
+            let hdr = lugtty.protocol.FrameHeader { channel: 0u64, kind: .Close, length: 0u64 }
+            let hbytes = lugtty.protocol.encode_header(hdr)
+            let _ = raw_send(rt.conns[i].fd, hbytes.view_of())
+        }
         close_raw(rt.conns[i].fd)
+    }
+    if rt.git_out_path.len() > 0 {
+        std.os.unlink_quiet(rt.git_out_path)
     }
     rt.panes.drain_with(|move lp| {
         let _ = pty.Pty.kill_and_close(move lp.pty)
@@ -6059,6 +6108,10 @@ pub fn runtime_new(move cfg: lugtty.config.Config) -> Runtime needs { std.sys.Po
         proc_checked_ns: 0u64,
         git_cwd_dirty: true,
         git_cwd_checked_ns: 0u64,
+        cwd_display: "",
+        home_dir: home_dir(),
+        had_sessions: false,
+        empty_since_ns: 0u64,
     }
 }
 
@@ -6089,12 +6142,14 @@ pub fn runtime_pump(mut rt: Runtime, timeout_ns: u64) needs { pty.PtySys, std.os
     }
     flush_pending_timeouts(mut rt)
     resolve_pending_exits(mut rt)
+    reap_successful_exits(mut rt)
     refresh_running_states(mut rt)
     refresh_git_context(mut rt)
     cleanup_detached_conns(mut rt)
     expire_toasts(mut rt)
     flush_notifications(mut rt)
     render_dirty_clients(mut rt)
+    sync_session_activity(mut rt)
 }
 
 /// Releases all panes, sockets and poller resources owned by a runtime.
@@ -6171,6 +6226,10 @@ pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sy
         proc_checked_ns: 0u64,
         git_cwd_dirty: true,
         git_cwd_checked_ns: 0u64,
+        cwd_display: "",
+        home_dir: home_dir(),
+        had_sessions: false,
+        empty_since_ns: 0u64,
     }
     defer { runtime_shutdown(move rt) }
     if !poll_register(mut rt, rt.listener_raw, TOKEN_LISTENER, std.sys.Interest.of(.Readable)) {
@@ -6182,7 +6241,13 @@ pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sy
         let pending_any = for i in 0..rt.conns.len() {
             if rt.conns[i].key_pending.len() > 0 { break true }
         } else { false }
-        let timeout = if pending_any { 20_000_000u64 } else { 120_000_000u64 }
+        let timeout = if rt.empty_since_ns != 0u64 {
+            5_000_000u64
+        } else if pending_any {
+            20_000_000u64
+        } else {
+            120_000_000u64
+        }
         let n = try {
             std.sys.Poll.wait(mut rt.poller, mut events, Option.Some(timeout))?
         } catch {
@@ -6208,12 +6273,14 @@ pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sy
         }
         flush_pending_timeouts(mut rt)
         resolve_pending_exits(mut rt)
+        reap_successful_exits(mut rt)
         refresh_running_states(mut rt)
         refresh_git_context(mut rt)
         cleanup_detached_conns(mut rt)
         expire_toasts(mut rt)
         flush_notifications(mut rt)
         render_dirty_clients(mut rt)
+        sync_session_activity(mut rt)
     }
     0u8
 }

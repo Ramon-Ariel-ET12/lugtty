@@ -1,0 +1,370 @@
+namespace lugtty.status
+
+// Pure, allocation-light status-line layout shared by rendering and mouse
+// hit-testing. Logical order:
+//   <MODE> | <GIT BRANCH> | <WORKING DIRECTORY> | <TABS> | <PROCESSES> | <SESSION>
+// The tab region takes the flexible middle; fixed segments are aligned right.
+
+pub const KIND_MODE: u8 = 1u8;
+pub const KIND_GIT: u8 = 2u8;
+pub const KIND_CWD: u8 = 3u8;
+pub const KIND_TAB: u8 = 4u8;
+pub const KIND_PROC: u8 = 5u8;
+pub const KIND_SESSION: u8 = 6u8;
+pub const KIND_SEP: u8 = 7u8;
+
+pub const SEP: str = " | ";
+
+pub struct TabInput {
+    pub id: u64,
+    pub label: str,
+}
+
+pub struct Segment {
+    pub x: u64,
+    pub width: u64,
+    pub kind: u8,
+    pub id: u64,
+    pub text: str,
+}
+
+pub struct Line {
+    pub cols: u64,
+    pub segments: Vec<Segment>,
+}
+
+pub fn TabInput.new(id: u64, label: str) -> TabInput {
+    TabInput { id, label: label.clone() }
+}
+
+priv fn clip_prefix(text: str, max_w: u64) -> str {
+    if max_w == 0u64 {
+        return ""
+    }
+    if lugtty.frame.text_width(text) <= max_w {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let used: u64 = 0u64
+    for ch in text.chars() {
+        let w = lugtty.frame.char_width(ch)
+        if used + w > max_w {
+            break
+        }
+        out.push_scalar(ch)
+        used += w
+    }
+    out.to_str() ?? ""
+}
+
+/// Replaces the user's home prefix with `~` and truncates paths from the
+/// front so the final directory components stay visible.
+pub fn format_cwd(cwd: str, home: str, max_w: u64) -> str {
+    if cwd.len() == 0u64 {
+        return "~"
+    }
+    let shown = if home.len() > 0 && cwd == home {
+        "~"
+    } else if home.len() > 0 && cwd.len() > home.len() && cwd.starts_with(home) && cwd.byte(home.len()) == 47u8 {
+        "~${cwd[home.len()..]}"
+    } else {
+        cwd.clone()
+    }
+    if max_w == 0u64 || lugtty.frame.text_width(shown) <= max_w {
+        return shown
+    }
+    if max_w == 1u64 {
+        return "…"
+    }
+    let budget = max_w - 1u64
+    // Prefer a clean component suffix: …, then /last/component(s).
+    let len = shown.len()
+    let idx = len
+    let found = false
+    let candidate = ""
+    while idx > 0u64 {
+        idx -= 1u64
+        if shown.byte(idx) == 47u8 {
+            let suffix = shown[idx..].clone()
+            let sw = lugtty.frame.text_width(suffix)
+            if sw <= budget {
+                candidate = suffix
+                found = true
+            } else if found {
+                break
+            }
+        }
+    }
+    if found {
+        return "…${candidate}"
+    }
+    // Single long component: keep its tail.
+    let out = std.bytes.Bytes.new()
+    out.push_str("…")
+    let total = lugtty.frame.text_width(shown)
+    let mut_skip = if total > budget { total - budget } else { 0u64 }
+    for ch in shown.chars() {
+        let w = lugtty.frame.char_width(ch)
+        if mut_skip > 0u64 {
+            if w <= mut_skip {
+                mut_skip -= w
+                continue
+            }
+            mut_skip = 0u64
+        }
+        out.push_scalar(ch)
+    }
+    out.to_str() ?? "…"
+}
+
+pub fn layout(cols: u64, mode: str, git: str, cwd: str, home: str, tabs: Vec<TabInput>, active_tab: u64, procs: u64, session: str) -> Line {
+    let segs = Vec.new<Segment>()
+    let line = Line { cols, segments: segs }
+    if cols == 0u64 {
+        return line
+    }
+    let mode_full = clip_prefix(mode, cols)
+    // Extremely narrow terminals still show the mode without overflowing.
+    if cols < 8u64 {
+        if mode_full.len() > 0u64 {
+            let mw = lugtty.frame.text_width(mode_full)
+            line.segments.push(Segment { x: 0u64, width: if mw > cols { cols } else { mw }, kind: KIND_MODE, id: 0u64, text: mode_full })
+        }
+        return line
+    }
+    let proc_text = "${procs}"
+    let session_full = session.clone()
+    let show_git = git.len() > 0u64 && cols >= 48u64
+    let show_cwd = cols >= 28u64
+    let cwd_limit: u64 = if cols >= 110u64 {
+        36u64
+    } else if cols >= 90u64 {
+        28u64
+    } else if cols >= 70u64 {
+        22u64
+    } else if cols >= 50u64 {
+        16u64
+    } else if cols >= 36u64 {
+        12u64
+    } else {
+        8u64
+    }
+    let cwd_text = if show_cwd { format_cwd(cwd, home, cwd_limit) } else { "" }
+    let show_proc = cols >= 24u64
+    let show_tabs = tabs.len() > 0u64 && cols >= 20u64
+    let session_text = session_full.clone()
+    // Fixed widths and tab space; progressively drop low-priority fixed groups
+    // when the terminal is narrow so the active tab and session survive.
+    let looping = true
+    while looping {
+        let mw = lugtty.frame.text_width(mode_full)
+        let gw = if show_git { lugtty.frame.text_width(git) } else { 0u64 }
+        let cw = if show_cwd { lugtty.frame.text_width(cwd_text) } else { 0u64 }
+        let pw = if show_proc { lugtty.frame.text_width(proc_text) } else { 0u64 }
+        let sw = lugtty.frame.text_width(session_text)
+        let fixed_w = mw + gw + cw + pw + sw
+        let left_count = 1u64 + (if show_git { 1u64 } else { 0u64 }) + (if show_cwd { 1u64 } else { 0u64 })
+        let right_count = 1u64 + (if show_proc { 1u64 } else { 0u64 })
+        let groups = left_count + right_count + (if show_tabs { 1u64 } else { 0u64 })
+        let sep_w = if groups > 1u64 { (groups - 1u64) * 3u64 } else { 0u64 }
+        let tab_avail = if cols > fixed_w + sep_w { cols - fixed_w - sep_w } else { 0u64 }
+        if show_tabs {
+            if tab_avail >= 4u64 {
+                break
+            }
+            // First try dropping lower-priority fixed context groups.
+            if show_proc && cols >= 18u64 {
+                show_proc = false
+                continue
+            }
+            if show_cwd {
+                show_cwd = false
+                cwd_text = ""
+                continue
+            }
+            if show_git {
+                show_git = false
+                continue
+            }
+            if show_proc {
+                show_proc = false
+                continue
+            }
+            // Keep the active tab alive in narrow terminals by trimming the
+            // session name before giving up the flexible tab region.
+            let sw_now = lugtty.frame.text_width(session_text)
+            if cols >= 20u64 && sw_now > 1u64 {
+                let needed = 4u64 - tab_avail
+                let allow = if sw_now > needed + 1u64 { sw_now - needed } else { 1u64 }
+                let trimmed = clip_prefix(session_full, allow)
+                if trimmed != session_text {
+                    session_text = trimmed
+                    continue
+                }
+            }
+            show_tabs = false
+            continue
+        }
+        if cols >= fixed_w + sep_w {
+            break
+        }
+        // Drop context groups in reverse priority order.
+        if show_proc && cols >= 18u64 {
+            show_proc = false
+            continue
+        }
+        if show_cwd {
+            show_cwd = false
+            cwd_text = ""
+            continue
+        }
+        if show_git {
+            show_git = false
+            continue
+        }
+        if show_proc {
+            show_proc = false
+            continue
+        }
+        // Only mode and session remain: truncate session, then mode if needed.
+        let mut_max_sess = if cols > 3u64 + mw { cols - 3u64 - mw } else { 1u64 }
+        session_text = clip_prefix(session_full, mut_max_sess)
+        break
+    }
+    // Final sanity: keep mode+separator+session inside cols.
+    let mw0 = lugtty.frame.text_width(mode_full)
+    let sw0 = lugtty.frame.text_width(session_text)
+    if mw0 + 3u64 + sw0 > cols {
+        if cols >= 5u64 {
+            let allow_sess = if cols > 3u64 + 2u64 { cols - 3u64 - 2u64 } else { 1u64 }
+            session_text = clip_prefix(session_full, if show_cwd || show_git || show_proc { 1u64 } else { allow_sess })
+            if mw0 + 3u64 + lugtty.frame.text_width(session_text) > cols {
+                session_text = clip_prefix(session_full, 1u64)
+            }
+        }
+    }
+    let mode_text = clip_prefix(mode_full, cols)
+    let mode_w = lugtty.frame.text_width(mode_text)
+    let mut_x: u64 = 0u64
+    // Left section.
+    line.segments.push(Segment { x: mut_x, width: mode_w, kind: KIND_MODE, id: 0u64, text: mode_text })
+    mut_x += mode_w
+    if show_git {
+        let sep = if mut_x + 3u64 <= cols { 3u64 } else { 0u64 }
+        if sep > 0u64 {
+            line.segments.push(Segment { x: mut_x, width: 3u64, kind: KIND_SEP, id: 0u64, text: SEP.clone() })
+            mut_x += 3u64
+            let gw = lugtty.frame.text_width(git)
+            line.segments.push(Segment { x: mut_x, width: gw, kind: KIND_GIT, id: 0u64, text: git.clone() })
+            mut_x += gw
+        }
+    }
+    if show_cwd && cwd_text.len() > 0u64 {
+        if mut_x + 3u64 <= cols {
+            line.segments.push(Segment { x: mut_x, width: 3u64, kind: KIND_SEP, id: 0u64, text: SEP.clone() })
+            mut_x += 3u64
+            let cw = lugtty.frame.text_width(cwd_text)
+            line.segments.push(Segment { x: mut_x, width: cw, kind: KIND_CWD, id: 0u64, text: cwd_text.clone() })
+            mut_x += cw
+        }
+    }
+    let left_end = mut_x
+    // Right section geometry.
+    let sess_w = lugtty.frame.text_width(session_text)
+    let proc_w = if show_proc { lugtty.frame.text_width(proc_text) } else { 0u64 }
+    let right_w = sess_w + proc_w + (if show_proc { 3u64 } else { 0u64 })
+    let right_x = if cols > right_w { cols - right_w } else { 0u64 }
+    // Tabs fill the remaining middle area.
+    if show_tabs && tabs.len() > 0u64 {
+        let tabs_start = if left_end + 3u64 <= right_x { left_end + 3u64 } else { left_end }
+        // separator before tabs
+        if left_end + 3u64 <= right_x {
+            line.segments.push(Segment { x: left_end, width: 3u64, kind: KIND_SEP, id: 0u64, text: SEP.clone() })
+        }
+        let tabs_end = if right_x >= 3u64 { right_x - 3u64 } else { right_x }
+        let tab_avail = if tabs_end > tabs_start { tabs_end - tabs_start } else { 0u64 }
+        let n = tabs.len()
+        if tab_avail >= 4u64 {
+            // Natural widths with 2-cell gaps, or proportional slots when tight.
+            let natural = 2u64 * (if n > 1u64 { n - 1u64 } else { 0u64 })
+            for ti in 0..n {
+                natural += lugtty.frame.text_width(tabs[ti].label)
+            }
+            if natural <= tab_avail {
+                let tx = tabs_start
+                let mut_x_tab = tx
+                for ti in 0..n {
+                    let label = tabs[ti].label.clone()
+                    let lw = lugtty.frame.text_width(label)
+                    if mut_x_tab + lw > tabs_end {
+                        break
+                    }
+                    line.segments.push(Segment { x: mut_x_tab, width: lw, kind: KIND_TAB, id: tabs[ti].id, text: label })
+                    mut_x_tab += lw + 2u64
+                }
+            } else {
+                let gap_total = if n > 1u64 { n - 1u64 } else { 0u64 }
+                let usable = if tab_avail > gap_total { tab_avail - gap_total } else { 0u64 }
+                let slot = usable / n
+                if slot >= 4u64 {
+                    let tx = tabs_start
+                    for ti in 0..n {
+                        let w = if ti + 1u64 == n {
+                            if tabs_end > tx { tabs_end - tx } else { slot }
+                        } else {
+                            slot
+                        }
+                        if tx >= tabs_end {
+                            break
+                        }
+                        let cap = if tx + w > tabs_end { tabs_end - tx } else { w }
+                        line.segments.push(Segment { x: tx, width: cap, kind: KIND_TAB, id: tabs[ti].id, text: tabs[ti].label.clone() })
+                        tx += w + 1u64
+                    }
+                } else if active_tab < n {
+                    let label = tabs[active_tab].label.clone()
+                    let w = lugtty.frame.text_width(label)
+                    let cap = if w > tab_avail { tab_avail } else { w }
+                    line.segments.push(Segment { x: tabs_start, width: cap, kind: KIND_TAB, id: tabs[active_tab].id, text: label })
+                }
+            }
+        }
+        if right_x >= 3u64 && right_x - 3u64 >= left_end {
+            line.segments.push(Segment { x: right_x - 3u64, width: 3u64, kind: KIND_SEP, id: 0u64, text: SEP.clone() })
+        }
+    } else if right_x >= left_end + 3u64 {
+        line.segments.push(Segment { x: left_end, width: 3u64, kind: KIND_SEP, id: 0u64, text: SEP.clone() })
+    }
+    // Right section: process count then session name.
+    let mut_rx = right_x
+    if show_proc {
+        line.segments.push(Segment { x: mut_rx, width: proc_w, kind: KIND_PROC, id: 0u64, text: proc_text.clone() })
+        mut_rx += proc_w
+        if mut_rx + 3u64 <= cols {
+            line.segments.push(Segment { x: mut_rx, width: 3u64, kind: KIND_SEP, id: 0u64, text: SEP.clone() })
+            mut_rx += 3u64
+        }
+    }
+    if mut_rx < cols || cols >= sess_w {
+        let x_sess = if mut_rx + sess_w <= cols { mut_rx } else if cols > sess_w { cols - sess_w } else { 0u64 }
+        line.segments.push(Segment { x: x_sess, width: sess_w, kind: KIND_SESSION, id: 0u64, text: session_text })
+    }
+    line
+}
+
+/// Returns (hit_kind, id) for a status-bar cell. Kinds mirror the runtime's
+/// mouse handler: mode/session open the Session Manager, tabs select a tab.
+pub fn hit(line: Line, x: u64) -> (u8, u64) {
+    for i in 0..line.segments.len() {
+        let s = line.segments[i]
+        if s.width > 0u64 && x >= s.x && x < s.x + s.width {
+            if s.kind == KIND_TAB {
+                return (3u8, s.id)
+            } else if s.kind == KIND_MODE || s.kind == KIND_SESSION {
+                return (1u8, 0u64)
+            }
+            return (0u8, 0u64)
+        }
+    }
+    (0u8, 0u64)
+}

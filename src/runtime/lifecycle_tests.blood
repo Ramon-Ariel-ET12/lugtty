@@ -1,0 +1,162 @@
+namespace lugtty.lifecycle_tests
+
+priv fn pump_until_no_sessions(mut rt: lugtty.runtime.Runtime, tries: u64) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let i: u64 = 0u64
+    while i < tries {
+        lugtty.runtime.runtime_pump(mut rt, 20_000_000u64)
+        if rt.model.sessions.len() == 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn pump_for(mut rt: lugtty.runtime.Runtime, n: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.SleepSys } {
+    let i: u64 = 0u64
+    while i < n {
+        lugtty.runtime.runtime_pump(mut rt, 20_000_000u64)
+        let _ = std.sys.SleepSys.usleep(5_000i32)
+        i += 1u64
+    }
+}
+
+test "successful last shell exit closes pane, tab and session, detaches clients and shuts down" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nnotify {\n    internal false\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        pump_for(mut rt, 3)
+        let ci = lugtty.runtime.runtime_add_loopback_client(mut rt, 1u64, 100u64, 30u64)
+        rt.conns[ci].client_id = 1u64
+        lugtty.runtime.runtime_pump(mut rt, 10_000_000u64)
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [101u8, 120u8, 105u8, 116u8, 13u8])
+        assert pump_until_no_sessions(mut rt, 120u64)
+        assert rt.model.sessions.len() == 0u64
+        assert rt.model.windows.len() == 0u64
+        // No main session is auto-created.
+        let list = lugtty.runtime.runtime_dispatch(mut rt, .SessionList)?
+        assert list == "{\"sessions\":[]}"
+        // Client is marked for clean detach and removed on cleanup.
+        pump_for(mut rt, 4)
+        assert rt.conns.len() == 0u64
+        assert rt.panes.len() == 0u64
+        // Grace tick then server requests quit.
+        let _ = std.sys.SleepSys.usleep(35_000i32)
+        lugtty.runtime.runtime_pump(mut rt, 0u64)
+        assert rt.quit
+        assert rt.model.sessions.len() == 0u64
+    }
+}
+
+test "successful pane exit closes only that pane; failing exit remains visible" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nnotify {\n    internal false\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        pump_for(mut rt, 2)
+        let ok_pane = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Columns, ratio_bp: 5000u64, command: "sleep 0.05; exit 0", shell: "" })?
+        assert ok_pane.contains("\"pane\":")
+        pump_for(mut rt, 16)
+        assert rt.model.windows[0].pane_count() == 1u64
+        assert rt.model.sessions.len() == 1u64
+        // Failing command pane stays open for inspection with exit status.
+        let bad_pane = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Columns, ratio_bp: 5000u64, command: "sleep 0.05; exit 7", shell: "" })?
+        assert bad_pane.contains("\"pane\":")
+        pump_for(mut rt, 16)
+        assert rt.model.windows[0].pane_count() == 2u64
+        let found_exit7 = for i in 0..rt.model.windows[0].panes.len() {
+            match rt.model.windows[0].panes[i].exit_status {
+                .Some(code) => if code == 7i64 { break true } else { false },
+                .None => false,
+            }
+        } else { false }
+        assert found_exit7
+    }
+}
+
+test "signaled shell exit is a failure and keeps the pane open" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nnotify {\n    internal false\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        pump_for(mut rt, 2)
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneRun { pane: .None, command: "kill -9 \"$$$$\"" })?
+        let i: u64 = 0u64
+        while i < 60u64 && rt.panes[0u64].status is .None {
+            lugtty.runtime.runtime_pump(mut rt, 20_000_000u64)
+            i += 1u64
+        }
+        assert rt.panes[0u64].status is .Some(_)
+        assert rt.model.sessions.len() == 1u64
+        assert rt.model.windows[0].panes.len() == 1u64
+        assert rt.model.windows[0].panes[0u64].exit_status is .Some(_)
+        let code = match rt.model.windows[0].panes[0u64].exit_status {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        assert code < 0i64
+    }
+}
+
+test "last session deletion migrates clients or detaches cleanly and does not recreate main" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nnotify {\n    internal false\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let a = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "a", cwd: "/tmp", shell: "" })?
+        assert a.contains("\"session\":1")
+        let b = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "b", cwd: "/tmp", shell: "" })?
+        assert b.contains("\"session\":5")
+        pump_for(mut rt, 2)
+        let ci = lugtty.runtime.runtime_add_loopback_client(mut rt, 1u64, 100u64, 30u64)
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionKill { session: .Some(1u64) })?
+        assert rt.model.sessions.len() == 1u64
+        assert rt.model.sessions[0].name == "b"
+        assert rt.conns[ci].session_id == 5u64
+        // Killing the final session detaches the client and leaves no session.
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionKill { session: .Some(5u64) })?
+        assert rt.model.sessions.len() == 0u64
+        assert rt.conns[ci].detach_requested
+        pump_for(mut rt, 3)
+        assert rt.conns.len() == 0u64
+        let list = lugtty.runtime.runtime_dispatch(mut rt, .SessionList)?
+        assert list == "{\"sessions\":[]}"
+        let _ = std.sys.SleepSys.usleep(35_000i32)
+        lugtty.runtime.runtime_pump(mut rt, 0u64)
+        assert rt.quit
+        assert rt.model.sessions.len() == 0u64
+    }
+}
+
+test "closing the last tab triggers shutdown; creation inside the grace window keeps server alive" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nnotify {\n    internal false\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "only", cwd: "/tmp", shell: "" })?
+        pump_for(mut rt, 2)
+        let closed = lugtty.runtime.runtime_dispatch(mut rt, .WindowClose { window: .None })?
+        assert closed.contains("\"closed_session\":true")
+        assert rt.model.sessions.len() == 0u64
+        // Start the empty grace window.
+        lugtty.runtime.runtime_pump(mut rt, 0u64)
+        assert rt.empty_since_ns != 0u64
+        assert !rt.quit
+        // A deliberate new session inside the grace window cancels shutdown.
+        let fresh = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "fresh", cwd: "/tmp", shell: "" })?
+        assert fresh.contains("\"session\":")
+        lugtty.runtime.runtime_pump(mut rt, 0u64)
+        assert rt.empty_since_ns == 0u64
+        assert !rt.quit
+        assert rt.model.sessions.len() == 1u64
+    }
+}
