@@ -709,6 +709,38 @@ pub fn window_step(mut s: lugtty.model.Server, session: Option<u64>, forward: bo
     id
 }
 
+/// Reorders a tab/window within its owning session by one slot. The active
+/// window id is unchanged; only window_ids order changes.
+pub fn move_window(mut s: lugtty.model.Server, window: u64, left: bool) -> u64 fails { Error } {
+    let si = match session_of_window(s, window) {
+        .Some(sid) => match session_index(s, sid) {
+            .Some(i) => i,
+            .None => fail .NoSession,
+        },
+        .None => fail .NoWindow,
+    };
+    let n = s.sessions[si].window_ids.len()
+    let pos = for i in 0..n {
+        if s.sessions[si].window_ids[i] == window { break i }
+    } else { n }
+    if pos >= n {
+        fail .NoWindow
+    }
+    let target = if left {
+        if pos == 0u64 { return window }
+        pos - 1u64
+    } else {
+        if pos + 1u64 >= n { return window }
+        pos + 1u64
+    }
+    let a = s.sessions[si].window_ids[pos]
+    let b = s.sessions[si].window_ids[target]
+    s.sessions[si].window_ids[pos] = b
+    s.sessions[si].window_ids[target] = a
+    s.event_seq += 1
+    window
+}
+
 priv fn session_of_window(s: lugtty.model.Server, window_id: u64) -> Option<u64> {
     for si in 0..s.sessions.len() {
         if s.sessions[si].window_ids.contains(window_id) {

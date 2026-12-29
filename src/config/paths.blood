@@ -47,6 +47,58 @@ pub fn socket_path() -> str needs { std.sys.Env } {
     "${runtime_dir()}/lugtty.sock"
 }
 
+pub fn lock_path() -> str needs { std.sys.Env } {
+    "${runtime_dir()}/lugtty.lock"
+}
+
+/// Acquires the per-runtime singleton server lock without blocking. Returns
+/// the locked file descriptor on success; None means another server already
+/// owns this runtime directory. The lock is independent of the socket path,
+/// so starting a second server can never unlink or steal a live server's
+/// socket.
+pub fn try_lock_path(path: str) -> Option<i32> needs { std.sys.Fs, std.os.Libc } {
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .ReadWriteCreate)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    };
+    let fd = match opened {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let locked = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !locked {
+        try {
+            std.sys.Fs.close(move fd)?
+        } catch {
+            std.sys.IoError { .. } => (),
+        };
+        return .None;
+    }
+    .Some(std.os.into_raw(move fd))
+}
+
+pub fn try_lock_server() -> Option<i32> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    try_lock_path(lock_path())
+}
+
+pub fn release_lock_raw(raw: i32) needs { std.sys.Fs, std.os.Libc } {
+    if raw < 0 {
+        return
+    }
+    let fd = std.os.from_raw(raw)
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    };
+}
+
 pub fn ensure_runtime_dir() needs { std.sys.Env, std.os.Libc } {
     let dir = runtime_dir()
     try {

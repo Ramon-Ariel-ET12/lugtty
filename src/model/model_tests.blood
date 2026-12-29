@@ -566,3 +566,71 @@ test "terminal resize preserves split ratios and constrains tiny layouts" {
     assert a.width >= lugtty.model.TILE_MIN_COLS && b.width >= lugtty.model.TILE_MIN_COLS
     assert a.x + a.width + 1u64 == b.x
 }
+
+test "uniform resize, boundary-aware float resize and pane rotation are consistent" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = lugtty.model.Window.create(10, "main", move lugtty.model.Pane.new(1, "left", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "right", "sh"), .Columns, 5000)?
+    let _ = w.focus_pane(1)?
+    let l0 = w.pane_rect(1)?
+    assert w.resize_active_uniform(true, 10u64)
+    assert w.pane_rect(1)?.width > l0.width
+    assert w.resize_active_uniform(false, 10u64)
+    assert w.pane_rect(1)?.width == l0.width
+    // Rotation swaps layout slots while retaining pane identity/focus.
+    let left_x0 = w.pane_rect(1)?.x
+    assert w.swap_active_order(true) == 1u64
+    assert w.pane_rect(1)?.x > left_x0
+    assert w.swap_active_order(false) == 1u64
+    assert w.pane_rect(1)?.x == left_x0
+    // Floating direction grows the named side, and inverts at a viewport
+    // boundary instead of vanishing or moving out of bounds.
+    let f = lugtty.model.Pane.new(3, "float", "sh")
+    let _ = w.create_floating(move f, lugtty.model.Rect { x: 10, y: 4, width: 30, height: 10 }, lugtty.model.FloatOptions.new())?
+    assert w.resize_active(.Left, 5u64)
+    let r1 = w.pane_rect(3)?
+    assert r1.x == 0u64 && r1.width == 40u64
+    assert w.resize_active(.Left, 5u64)
+    let r2 = w.pane_rect(3)?
+    assert r2.width < r1.width && r2.x == 0u64
+    assert r2.width >= lugtty.model.float_min_size(area).0
+    assert w.resize_active_uniform(true, 5u64)
+    let r3 = w.pane_rect(3)?
+    assert r3.width >= r2.width && r3.height >= r2.height
+    assert r3.x >= area.x && r3.x + r3.width <= area.x + area.width
+    assert r3.y >= area.y && r3.y + r3.height <= area.y + area.height
+}
+
+test "nested three-column resize picks the adjacent facing boundary and inverts at viewport edges" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = lugtty.model.Window.create(10, "main", move lugtty.model.Pane.new(1, "left", "sh"), area)
+    let _ = w.split_pane(1, move lugtty.model.Pane.new(2, "mid", "sh"), .Columns, 5000)?
+    let _ = w.split_pane(2, move lugtty.model.Pane.new(3, "right", "sh"), .Columns, 5000)?
+    // Layout: pane1 | (pane2 | pane3). Focus the middle pane and press Left:
+    // its left boundary faces the root split, so pane2 grows and pane1
+    // shrinks, rather than shrinking pane2 against pane3.
+    let _ = w.focus_pane(2)?
+    let p1a = w.pane_rect(1)?
+    let p2a = w.pane_rect(2)?
+    let p3a = w.pane_rect(3)?
+    assert w.resize_active(.Left, 10u64)
+    let p1b = w.pane_rect(1)?
+    let p2b = w.pane_rect(2)?
+    let p3b = w.pane_rect(3)?
+    assert p2b.width > p2a.width
+    assert p1b.width < p1a.width
+    assert p2b.x < p2a.x
+    assert p1b.x == p1a.x
+    assert p3b.width >= p3a.width
+    assert p3a.width > 0u64
+    // Rightmost pane pressing Right has no right neighbor, so the strategy
+    // inverts on the nearest boundary: active shrinks and its left sibling
+    // grows.
+    let _ = w.focus_pane(3)?
+    let r0 = w.pane_rect(3)?
+    let m0 = w.pane_rect(2)?
+    assert w.resize_active(.Right, 10u64)
+    assert w.pane_rect(3)?.width < r0.width
+    assert w.pane_rect(2)?.width > m0.width
+    assert_grid_invariants(w, area)
+}

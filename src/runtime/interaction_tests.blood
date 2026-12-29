@@ -143,3 +143,58 @@ test "palette searches features, shows shortcuts and executes toggle floating" {
         assert rt.conns[ci].ui == .Move
     }
 }
+
+test "zellij-style defaults drive splits, rename, resize, move and mouse mode" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nleader-timeout 0\nnotify {\n    internal false\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        pump_once(mut rt, 2)
+        let ci = lugtty.runtime.runtime_add_loopback_client(mut rt, 1u64, 100u64, 36u64)
+        // Leader v splits columns (right), Leader s splits rows (down).
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 118u8])
+        assert rt.model.windows[0u64].pane_count() == 2u64
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 115u8])
+        assert rt.model.windows[0u64].pane_count() == 3u64
+        // Leader . opens pane rename; the card title/name updates.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 46u8])
+        assert rt.conns[ci].ui == .Prompt
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [98u8, 117u8, 105u8, 108u8, 100u8, 13u8])
+        assert rt.conns[ci].ui == .Normal
+        let active_id = rt.model.windows[0u64].active_pane
+        let ai = rt.model.windows[0u64].pane_index(active_id) ?? 99u64
+        assert rt.model.windows[0u64].panes[ai].title == "build"
+        // Resize mode: = grows all touching borders, - shrinks them back.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 114u8])
+        assert rt.conns[ci].ui == .Resize
+        let before = rt.model.windows[0u64].pane_rect(active_id)?
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [61u8])
+        let grown = rt.model.windows[0u64].pane_rect(rt.model.windows[0u64].active_pane)?
+        assert grown.width > before.width || grown.height > before.height
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [45u8])
+        let restored = rt.model.windows[0u64].pane_rect(rt.model.windows[0u64].active_pane)?
+        assert restored.width == before.width && restored.height == before.height
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [113u8])
+        assert rt.conns[ci].ui == .Normal
+        // Move mode: n rotates the active pane to the next tiled slot; q exits.
+        let r0 = rt.model.windows[0u64].pane_rect(rt.model.windows[0u64].active_pane)?
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 109u8])
+        assert rt.conns[ci].ui == .Move
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [110u8])
+        let r1 = rt.model.windows[0u64].pane_rect(rt.model.windows[0u64].active_pane)?
+        assert r1.x != r0.x || r1.y != r0.y || r1.width != r0.width || r1.height != r0.height
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [113u8])
+        assert rt.conns[ci].ui == .Normal
+        // u toggles mouse capture.
+        assert rt.config.mouse
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 117u8])
+        assert !rt.config.mouse
+        // Leader o opens the Session Manager (Zellij session-manager key).
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 111u8])
+        assert rt.conns[ci].ui == .Manager
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [113u8])
+        assert rt.conns[ci].ui == .Normal
+    }
+}

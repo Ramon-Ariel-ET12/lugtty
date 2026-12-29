@@ -1159,7 +1159,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix
 fn main_body() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Tty, pty.PtySys } {
     let args = std.os.args()
     if args.len() == 0 {
-        return lugtty.client.attach_interactive("")
+        // `lugtty` with no arguments attaches to the first existing session or
+        // creates `main` atomically through attach-or-create; explicit
+        // `attach` remains no-create.
+        return lugtty.client.attach_interactive_create("")
     }
     let raw_command = args[0].clone()
     let command = lugtty.cli.canonical(raw_command)

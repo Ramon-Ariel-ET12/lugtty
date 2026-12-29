@@ -35,14 +35,26 @@ pub enum Action {
     PaneResizeRight,
     PaneResizeUp,
     PaneResizeDown,
+    PaneResizeIncrease,
+    PaneResizeDecrease,
+    PaneSwapLeft,
+    PaneSwapRight,
+    PaneSwapUp,
+    PaneSwapDown,
+    PaneMoveNext,
+    PaneMovePrev,
+    ToggleMouse,
     WindowNew,
     WindowClose,
     WindowNext,
     WindowPrev,
+    WindowMoveLeft,
+    WindowMoveRight,
     WindowSelect(u64),
     SessionManager,
     SessionNew,
     SessionDetach,
+    SessionQuit,
     CommandPalette,
     CommandPrompt,
     NotificationsHistory,
@@ -108,6 +120,28 @@ pub fn Action.from_name(name: str) -> Option<Action> {
         return .Some(Action.PaneResizeUp)
     } else if name == "pane.resize-down" || name.starts_with("pane.resize-down-") {
         return .Some(Action.PaneResizeDown)
+    } else if name == "pane.resize-increase" || name == "pane.resize-grow" {
+        return .Some(Action.PaneResizeIncrease)
+    } else if name == "pane.resize-decrease" || name == "pane.resize-shrink" {
+        return .Some(Action.PaneResizeDecrease)
+    } else if name == "pane.swap-left" || name == "pane.move-left" {
+        return .Some(Action.PaneSwapLeft)
+    } else if name == "pane.swap-right" || name == "pane.move-right" {
+        return .Some(Action.PaneSwapRight)
+    } else if name == "pane.swap-up" || name == "pane.move-up" {
+        return .Some(Action.PaneSwapUp)
+    } else if name == "pane.swap-down" || name == "pane.move-down" {
+        return .Some(Action.PaneSwapDown)
+    } else if name == "pane.move-next" {
+        return .Some(Action.PaneMoveNext)
+    } else if name == "pane.move-prev" || name == "pane.move-previous" {
+        return .Some(Action.PaneMovePrev)
+    } else if name == "mouse.toggle" || name == "toggle-mouse" || name == "mouse" {
+        return .Some(Action.ToggleMouse)
+    } else if name == "window.move-left" || name == "tab.move-left" {
+        return .Some(Action.WindowMoveLeft)
+    } else if name == "window.move-right" || name == "tab.move-right" {
+        return .Some(Action.WindowMoveRight)
     } else if name == "window.new" || name == "tab.new" {
         return .Some(Action.WindowNew)
     } else if name == "window.close" || name == "tab.close" {
@@ -124,6 +158,8 @@ pub fn Action.from_name(name: str) -> Option<Action> {
         return .Some(Action.SessionNew)
     } else if name == "session.detach" {
         return .Some(Action.SessionDetach)
+    } else if name == "session.quit" || name == "quit" {
+        return .Some(Action.SessionQuit)
     } else if name == "layout.menu" {
         return .Some(Action.SessionManager)
     } else if name == "command.palette" {
@@ -177,39 +213,51 @@ pub fn catalog() -> Vec<CommandInfo> {
     items.push(ci_cmd(.PaneTile, "Return floating pane to tiled layout", "Tile a floating pane back into the layout grid", "", "float floating tile tiled layout return dock pane", 3u8))
     items.push(ci_cmd(.ModeMove, "Move mode", "Persistent mode: move a floating pane or swap tiled panes with arrows or hjkl", "m", "move floating pane swap tiled arrows hjkl mode", 2u8))
     items.push(ci_cmd(.ModeResize, "Resize mode", "Persistent mode: resize the focused tiled boundary or floating pane with arrows or hjkl", "r", "resize floating pane boundary split size arrows hjkl mode", 2u8))
-    items.push(ci_cmd(.PaneRaise, "Raise floating pane", "Bring the active floating pane to the front", "o", "raise floating pane z-order focus window", 3u8))
-    items.push(ci_cmd(.PaneHide, "Hide/show floating pane", "Toggle visibility of the active floating pane", "v", "hide show floating pane visibility toggle", 3u8))
-    items.push(ci_cmd(.PanePin, "Pin/unpin floating pane", "Prevent or allow moving and resizing the active floating pane", "p", "pin unpin floating pane lock move resize", 3u8))
-    items.push(ci_cmd(.PaneModal, "Toggle modal floating pane", "Make the active floating pane capture focus until dismissed", "O", "modal floating pane focus capture overlay", 3u8))
+    items.push(ci_cmd(.PaneRaise, "Raise floating pane", "Bring the active floating pane to the front", "", "raise floating pane z-order focus window", 3u8))
+    items.push(ci_cmd(.PaneHide, "Hide/show floating pane", "Toggle visibility of the active floating pane", "", "hide show floating pane visibility toggle", 3u8))
+    items.push(ci_cmd(.PanePin, "Pin/unpin floating pane", "Prevent or allow moving and resizing the active floating pane", "i", "pin unpin floating pane lock move resize", 3u8))
+    items.push(ci_cmd(.PaneModal, "Toggle modal floating pane", "Make the active floating pane capture focus until dismissed", "", "modal floating pane focus capture overlay", 3u8))
     // Panes and splits.
-    items.push(ci_cmd(.PaneSplitColumns, "Split pane columns", "Split the active pane vertically into left and right cards", "|", "split pane vertical columns right new", 1u8))
-    items.push(ci_cmd(.PaneSplitRows, "Split pane rows", "Split the active pane horizontally into top and bottom cards", "-", "split pane horizontal rows down new", 1u8))
+    items.push(ci_cmd(.PaneSplitColumns, "Split pane columns", "Split the active pane vertically into left and right cards", "v", "split pane vertical columns right new", 1u8))
+    items.push(ci_cmd(.PaneSplitRows, "Split pane rows", "Split the active pane horizontally into top and bottom cards", "s", "split pane horizontal rows down new", 1u8))
     items.push(ci_cmd(.PaneFocusLeft, "Focus pane left", "Move focus to the pane to the left", "h", "focus pane left h arrow", 1u8))
     items.push(ci_cmd(.PaneFocusRight, "Focus pane right", "Move focus to the pane to the right", "l", "focus pane right l arrow", 1u8))
     items.push(ci_cmd(.PaneFocusUp, "Focus pane up", "Move focus to the pane above", "k", "focus pane up k arrow", 1u8))
     items.push(ci_cmd(.PaneFocusDown, "Focus pane down", "Move focus to the pane below", "j", "focus pane down j arrow", 1u8))
-    items.push(ci_cmd(.PaneNext, "Focus next pane", "Cycle focus forward through panes", "Tab", "focus next pane cycle switch", 1u8))
-    items.push(ci_cmd(.PanePrev, "Focus previous pane", "Cycle focus backward through panes", "Shift+Tab", "focus previous pane cycle switch", 1u8))
+    items.push(ci_cmd(.PaneNext, "Focus next pane", "Cycle focus forward through panes", ";", "focus next pane cycle switch", 1u8))
+    items.push(ci_cmd(.PanePrev, "Focus previous/last pane", "Cycle focus backward through panes", "Tab", "focus previous last pane cycle switch", 1u8))
     items.push(ci_cmd(.PaneZoom, "Toggle pane zoom", "Zoom the active tiled pane to fill the tab", "z", "zoom fullscreen maximize pane", 1u8))
     items.push(ci_cmd(.PaneClose, "Close pane", "Close the focused pane, its tab or session when it is the last", "x", "close kill pane exit", 1u8))
-    items.push(ci_cmd(.RenamePane, "Rename pane", "Give the focused pane a readable title", "t", "rename pane title label", 1u8))
+    items.push(ci_cmd(.RenamePane, "Rename pane", "Give the focused pane a readable title", ".", "rename pane title label", 1u8))
+    items.push(ci_cmd(.PaneResizeIncrease, "Grow focused pane", "Resize mode: grow the focused pane across all available borders", "=", "resize grow increase all border pane", 3u8))
+    items.push(ci_cmd(.PaneResizeDecrease, "Shrink focused pane", "Resize mode: shrink the focused pane across all borders", "-", "resize shrink decrease all border pane", 3u8))
+    items.push(ci_cmd(.PaneSwapLeft, "Swap pane left", "Move mode: swap the focused pane with its left neighbor", "h", "move swap pane left arrange", 3u8))
+    items.push(ci_cmd(.PaneSwapRight, "Swap pane right", "Move mode: swap the focused pane with its right neighbor", "l", "move swap pane right arrange", 3u8))
+    items.push(ci_cmd(.PaneSwapUp, "Swap pane up", "Move mode: swap the focused pane with its upper neighbor", "k", "move swap pane up arrange", 3u8))
+    items.push(ci_cmd(.PaneSwapDown, "Swap pane down", "Move mode: swap the focused pane with its lower neighbor", "j", "move swap pane down arrange", 3u8))
+    items.push(ci_cmd(.PaneMoveNext, "Rotate pane forward", "Move mode: move the focused pane to the next layout slot", "n", "move rotate forward next pane slot", 3u8))
+    items.push(ci_cmd(.PaneMovePrev, "Rotate pane backward", "Move mode: move the focused pane to the previous layout slot", "p", "move rotate backward previous pane slot", 3u8))
+    items.push(ci_cmd(.ToggleMouse, "Toggle mouse mode", "Enable or disable Lugtty mouse capture; off passes drags to the terminal", "u", "mouse toggle capture passthrough drag select wheel", 1u8))
     // Tabs.
-    items.push(ci_cmd(.WindowNew, "New tab", "Create a tab with a new shell pane", "n", "new tab window shell create", 1u8))
-    items.push(ci_cmd(.WindowNext, "Next tab", "Switch to the next tab", "", "next tab window switch", 1u8))
-    items.push(ci_cmd(.WindowPrev, "Previous tab", "Switch to the previous tab", "", "previous prev tab window switch", 1u8))
-    items.push(ci_cmd(.WindowClose, "Close tab", "Close the active tab and its panes", "X", "close tab window", 1u8))
+    items.push(ci_cmd(.WindowNew, "New tab", "Create a tab with a new shell pane", "t", "new tab window shell create", 1u8))
+    items.push(ci_cmd(.WindowNext, "Next tab", "Switch to the next tab", "n", "next tab window switch", 1u8))
+    items.push(ci_cmd(.WindowPrev, "Previous tab", "Switch to the previous tab", "p", "previous prev tab window switch", 1u8))
+    items.push(ci_cmd(.WindowClose, "Close tab", "Close the active tab and its panes", "w", "close tab window", 1u8))
+    items.push(ci_cmd(.WindowMoveLeft, "Move tab left", "Move the active tab one position left in the tab strip", "[", "move reorder tab left window", 1u8))
+    items.push(ci_cmd(.WindowMoveRight, "Move tab right", "Move the active tab one position right in the tab strip", "]", "move reorder tab right window", 1u8))
     items.push(ci_cmd(.RenameWindow, "Rename tab", "Give the active tab a readable name", ",", "rename tab window label", 1u8))
     // Sessions, modes and surfaces.
-    items.push(ci_cmd(.SessionManager, "Open Session Manager", "Manage sessions, tabs, panes and layouts in one overlay", "s", "session manager tabs panes layouts switcher", 1u8))
+    items.push(ci_cmd(.SessionManager, "Open Session Manager", "Manage sessions, tabs, panes and layouts in one overlay", "o", "session manager tabs panes layouts switcher", 1u8))
     items.push(ci_cmd(.SessionNew, "New session", "Create a new session and attach to it", "", "new session create attach", 1u8))
-    items.push(ci_cmd(.SessionDetach, "Detach from session", "Leave the server running and return to the shell", "d", "detach leave quit session", 1u8))
+    items.push(ci_cmd(.SessionDetach, "Detach from session", "Leave the server running and return to the shell", "d", "detach leave session", 1u8))
+    items.push(ci_cmd(.SessionQuit, "Quit current session", "Close the current session and all its panes; the server exits after the last one", "Ctrl+q", "quit exit close kill session", 1u8))
     items.push(ci_cmd(.NotificationsHistory, "Notification history", "Open the notification inbox and history", "N", "notifications notification bell history inbox unread", 1u8))
-    items.push(ci_cmd(.ModeScroll, "Scroll mode", "Persistent mode: browse scrollback and select text", "[", "scroll scrollback history copy selection mode", 2u8))
+    items.push(ci_cmd(.ModeScroll, "Scroll mode", "Persistent mode: browse scrollback and select text", "b", "scroll scrollback history copy selection mode", 2u8))
     items.push(ci_cmd(.ModeSearch, "Search mode", "Search visible rows and scrollback incrementally", "/", "search find history scrollback mode", 2u8))
     items.push(ci_cmd(.CommandPrompt, "Command prompt", "Run a lugtty command by name", ":", "command prompt run execute cli", 1u8))
     items.push(ci_cmd(.CommandPalette, "Command palette", "Search all commands and features", "?", "palette command search discover help", 1u8))
     items.push(ci_cmd(.ModeLock, "Lock keyboard pass-through", "Pass keys directly to the pane; press the leader key to unlock", "L", "lock passthrough keyboard unlock mode", 2u8))
-    items.push(ci_cmd(.Help, "Keybinding help", "Show the interactive keybinding reference", "", "help keys shortcuts bindings reference", 3u8))
+    items.push(ci_cmd(.Help, "Keybinding help", "Show the interactive keybinding reference", "a", "help keys shortcuts bindings reference", 3u8))
     items
 }
 
@@ -297,14 +345,26 @@ pub fn Action.name(a: Action) -> str {
         Action.PaneResizeRight => "pane.resize-right",
         Action.PaneResizeUp => "pane.resize-up",
         Action.PaneResizeDown => "pane.resize-down",
+        Action.PaneResizeIncrease => "pane.resize-increase",
+        Action.PaneResizeDecrease => "pane.resize-decrease",
+        Action.PaneSwapLeft => "pane.swap-left",
+        Action.PaneSwapRight => "pane.swap-right",
+        Action.PaneSwapUp => "pane.swap-up",
+        Action.PaneSwapDown => "pane.swap-down",
+        Action.PaneMoveNext => "pane.move-next",
+        Action.PaneMovePrev => "pane.move-prev",
+        Action.ToggleMouse => "mouse.toggle",
         Action.WindowNew => "window.new",
         Action.WindowClose => "window.close",
         Action.WindowNext => "window.next",
         Action.WindowPrev => "window.prev",
+        Action.WindowMoveLeft => "window.move-left",
+        Action.WindowMoveRight => "window.move-right",
         Action.SessionManager => "session.manager",
         Action.WindowSelect(_) => "window.select",
         Action.SessionNew => "session.new",
         Action.SessionDetach => "session.detach",
+        Action.SessionQuit => "session.quit",
         Action.CommandPalette => "command.palette",
         Action.CommandPrompt => "command.prompt",
         Action.NotificationsHistory => "notifications.history",
@@ -817,24 +877,68 @@ pub fn KeyMap.new(cfg: lugtty.config.Config) -> KeyMap {
         move_bindings: Vec.new<Binding>(),
         lug: Vec.new<Binding>(),
     }
-    add_binding(mut map, "normal", "Alt+Left", Action.PaneFocusLeft)
-    add_binding(mut map, "normal", "Alt+Right", Action.PaneFocusRight)
-    add_binding(mut map, "normal", "Alt+Up", Action.PaneFocusUp)
-    add_binding(mut map, "normal", "Alt+Down", Action.PaneFocusDown)
-    // Some terminals encode modified arrows without the leading 1.
-    add_raw_binding(mut map, "normal", "ESC[3D", Action.PaneFocusLeft)
-    add_raw_binding(mut map, "normal", "ESC[3C", Action.PaneFocusRight)
-    add_raw_binding(mut map, "normal", "ESC[3A", Action.PaneFocusUp)
-    add_raw_binding(mut map, "normal", "ESC[3B", Action.PaneFocusDown)
-    add_binding(mut map, "normal", "Alt+1", Action.WindowSelect(1))
-    add_binding(mut map, "normal", "Alt+2", Action.WindowSelect(2))
-    add_binding(mut map, "normal", "Alt+3", Action.WindowSelect(3))
-    add_binding(mut map, "normal", "Alt+4", Action.WindowSelect(4))
-    add_binding(mut map, "normal", "Alt+5", Action.WindowSelect(5))
-    add_binding(mut map, "normal", "Alt+6", Action.WindowSelect(6))
-    add_binding(mut map, "normal", "Alt+7", Action.WindowSelect(7))
-    add_binding(mut map, "normal", "Alt+8", Action.WindowSelect(8))
-    add_binding(mut map, "normal", "Alt+9", Action.WindowSelect(9))
+    // Leader-driven defaults mirror the user's Zellij configuration: no
+    // default Ctrl/Alt letter chords in Normal mode, so programs inside panes
+    // keep those keys. Users can still add direct `bind` entries in config.
+    // Leader (Zellij "pane" mode)
+    add_binding(mut map, "lug", "Esc", Action.ModeNormal)
+    add_binding(mut map, "lug", "Enter", Action.ModeNormal)
+    add_binding(mut map, "lug", "Ctrl+Space", Action.ModeNormal)
+    add_binding(mut map, "lug", "h", Action.PaneFocusLeft)
+    add_binding(mut map, "lug", "Left", Action.PaneFocusLeft)
+    add_binding(mut map, "lug", "j", Action.PaneFocusDown)
+    add_binding(mut map, "lug", "Down", Action.PaneFocusDown)
+    add_binding(mut map, "lug", "k", Action.PaneFocusUp)
+    add_binding(mut map, "lug", "Up", Action.PaneFocusUp)
+    add_binding(mut map, "lug", "l", Action.PaneFocusRight)
+    add_binding(mut map, "lug", "Right", Action.PaneFocusRight)
+    add_binding(mut map, "lug", "Tab", Action.PanePrev)
+    add_binding(mut map, "lug", "Shift+Tab", Action.PanePrev)
+    add_binding(mut map, "lug", ";", Action.PaneNext)
+    add_binding(mut map, "lug", "v", Action.PaneSplitColumns)
+    add_binding(mut map, "lug", "|", Action.PaneSplitColumns)
+    add_binding(mut map, "lug", "s", Action.PaneSplitRows)
+    add_binding(mut map, "lug", "-", Action.PaneSplitRows)
+    add_binding(mut map, "lug", "x", Action.PaneClose)
+    add_binding(mut map, "lug", "z", Action.PaneZoom)
+    add_binding(mut map, "lug", "f", Action.PaneToggleFloat)
+    add_binding(mut map, "lug", "e", Action.PaneToggleFloat)
+    add_binding(mut map, "lug", "i", Action.PanePin)
+    add_binding(mut map, "lug", "u", Action.ToggleMouse)
+    add_binding(mut map, "lug", "r", Action.ModeResize)
+    add_binding(mut map, "lug", "m", Action.ModeMove)
+    add_binding(mut map, "lug", ".", Action.RenamePane)
+    add_binding(mut map, "lug", "t", Action.WindowNew)
+    add_binding(mut map, "lug", "w", Action.WindowClose)
+    add_binding(mut map, "lug", "n", Action.WindowNext)
+    add_binding(mut map, "lug", "p", Action.WindowPrev)
+    add_binding(mut map, "lug", "[", Action.WindowMoveLeft)
+    add_binding(mut map, "lug", "]", Action.WindowMoveRight)
+    add_binding(mut map, "lug", "1", Action.WindowSelect(1))
+    add_binding(mut map, "lug", "2", Action.WindowSelect(2))
+    add_binding(mut map, "lug", "3", Action.WindowSelect(3))
+    add_binding(mut map, "lug", "4", Action.WindowSelect(4))
+    add_binding(mut map, "lug", "5", Action.WindowSelect(5))
+    add_binding(mut map, "lug", "6", Action.WindowSelect(6))
+    add_binding(mut map, "lug", "7", Action.WindowSelect(7))
+    add_binding(mut map, "lug", "8", Action.WindowSelect(8))
+    add_binding(mut map, "lug", "9", Action.WindowSelect(9))
+    add_binding(mut map, "lug", ",", Action.RenameWindow)
+    add_binding(mut map, "lug", "b", Action.ModeScroll)
+    add_binding(mut map, "lug", "/", Action.ModeSearch)
+    add_binding(mut map, "lug", "d", Action.SessionDetach)
+    add_binding(mut map, "lug", "o", Action.SessionManager)
+    add_binding(mut map, "lug", "a", Action.Help)
+    add_binding(mut map, "lug", "Ctrl+q", Action.SessionQuit)
+    add_binding(mut map, "lug", "N", Action.NotificationsHistory)
+    add_binding(mut map, "lug", ":", Action.CommandPrompt)
+    add_binding(mut map, "lug", "?", Action.CommandPalette)
+    add_binding(mut map, "lug", "Space", Action.CommandPalette)
+    add_binding(mut map, "lug", "L", Action.ModeLock)
+    // Resize mode: h/j/k/l grow that side, = / - grow or shrink all borders.
+    add_binding(mut map, "resize", "Esc", Action.ModeNormal)
+    add_binding(mut map, "resize", "Enter", Action.ModeNormal)
+    add_binding(mut map, "resize", "q", Action.ModeNormal)
     add_binding(mut map, "resize", "Left", Action.PaneResizeLeft)
     add_binding(mut map, "resize", "Right", Action.PaneResizeRight)
     add_binding(mut map, "resize", "Up", Action.PaneResizeUp)
@@ -843,10 +947,24 @@ pub fn KeyMap.new(cfg: lugtty.config.Config) -> KeyMap {
     add_binding(mut map, "resize", "j", Action.PaneResizeDown)
     add_binding(mut map, "resize", "k", Action.PaneResizeUp)
     add_binding(mut map, "resize", "l", Action.PaneResizeRight)
-    add_binding(mut map, "resize", "Enter", Action.ModeNormal)
-    add_binding(mut map, "resize", "Esc", Action.ModeNormal)
-    add_binding(mut map, "lug", "Ctrl+Space", Action.ModeNormal)
-    add_binding(mut map, "lug", "Esc", Action.ModeNormal)
+    add_binding(mut map, "resize", "=", Action.PaneResizeIncrease)
+    add_binding(mut map, "resize", "+", Action.PaneResizeIncrease)
+    add_binding(mut map, "resize", "-", Action.PaneResizeDecrease)
+    // Move mode: directional swap plus forward/backward rotation.
+    add_binding(mut map, "move", "Esc", Action.ModeNormal)
+    add_binding(mut map, "move", "Enter", Action.ModeNormal)
+    add_binding(mut map, "move", "q", Action.ModeNormal)
+    add_binding(mut map, "move", "h", Action.PaneSwapLeft)
+    add_binding(mut map, "move", "Left", Action.PaneSwapLeft)
+    add_binding(mut map, "move", "l", Action.PaneSwapRight)
+    add_binding(mut map, "move", "Right", Action.PaneSwapRight)
+    add_binding(mut map, "move", "k", Action.PaneSwapUp)
+    add_binding(mut map, "move", "Up", Action.PaneSwapUp)
+    add_binding(mut map, "move", "j", Action.PaneSwapDown)
+    add_binding(mut map, "move", "Down", Action.PaneSwapDown)
+    add_binding(mut map, "move", "n", Action.PaneMoveNext)
+    add_binding(mut map, "move", "Tab", Action.PaneMoveNext)
+    add_binding(mut map, "move", "p", Action.PaneMovePrev)
     for i in 0..cfg.bindings.len() {
         match cfg.bindings.get_view(i) {
             .Some(b) => {
@@ -859,27 +977,6 @@ pub fn KeyMap.new(cfg: lugtty.config.Config) -> KeyMap {
         }
     }
     map
-}
-
-priv fn add_raw_binding(mut map: KeyMap, mode: str, key: str, action: Action) {
-    let seq = if key == "ESC[3D" {
-        "\u{1b}[3D"
-    } else if key == "ESC[3C" {
-        "\u{1b}[3C"
-    } else if key == "ESC[3A" {
-        "\u{1b}[3A"
-    } else if key == "ESC[3B" {
-        "\u{1b}[3B"
-    } else {
-        ""
-    }
-    if seq.len() == 0 {
-        return
-    }
-    let binding = Binding.new(mode, key, seq, action)
-    if mode == "normal" {
-        map.normal.push(binding)
-    }
 }
 
 /// Finds the longest matching binding at the start of `data`.

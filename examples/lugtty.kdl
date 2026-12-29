@@ -71,13 +71,20 @@ git {
     refresh 5                      // seconds between async probes (1..3600)
 }
 
-// Direct bindings are optional; leader-mode actions and the command palette
-// work without any of these.
-bind mode="normal" key="Alt+Left" action="pane.focus-left"
-bind mode="normal" key="Alt+Right" action="pane.focus-right"
-bind mode="normal" key="Alt+Up" action="pane.focus-up"
-bind mode="normal" key="Alt+Down" action="pane.focus-down"
-bind mode="normal" key="Alt+h" action="pane.focus-left"
-bind mode="normal" key="Alt+j" action="pane.focus-down"
-bind mode="normal" key="Alt+k" action="pane.focus-up"
-bind mode="normal" key="Alt+l" action="pane.focus-right"
+// Default interactive keys follow the Zellij-style leader-driven layout:
+// Alt+Space enters Leader; v/s split columns/rows; h/j/k/l focus; Tab/;
+// previous/next pane; f (or e) toggle float; i pin; u mouse; r resize; m move;
+// . rename pane; t new tab; n/p next/prev tab; [/] move tab; 1-9 select tab;
+// b scroll; / search; o Session Manager; d detach; a help; w close tab;
+// x close pane; and optional ?/:/N/L palette/prompt/history/lock.
+//
+// Direct bindings are optional and all application Alt/Ctrl chords are free
+// by default. Uncomment to add your own normal-mode chords:
+// bind mode="normal" key="Alt+Left" action="pane.focus-left"
+// bind mode="normal" key="Alt+Right" action="pane.focus-right"
+// bind mode="normal" key="Alt+Up" action="pane.focus-up"
+// bind mode="normal" key="Alt+Down" action="pane.focus-down"
+// bind mode="normal" key="Alt+h" action="pane.focus-left"
+// bind mode="normal" key="Alt+j" action="pane.focus-down"
+// bind mode="normal" key="Alt+k" action="pane.focus-up"
+// bind mode="normal" key="Alt+l" action="pane.focus-right"

@@ -12,15 +12,14 @@ test "PTY and VT dimensions stay identical to tiled geometry after split and res
         let w = rt.model.windows[0]
         for pi in 0..w.panes.len() {
             let pid = w.panes[pi].id
-            let rect = w.pane_rect(pid) ?? lugtty.model.Rect.empty()
-            let lpi = match lugtty.runtime.find_pane_model_index(rt.model, pid) { .Some(_) => 0u64, .None => 999u64 }
-            let _ = lpi
+            let inner = lugtty.runtime.pane_inner_rect(w, w.panes[pi])
+            assert inner.width > 0u64 && inner.height > 0u64
             let mut_found = false
             for li in 0..rt.panes.len() {
                 if rt.panes[li].pane_id == pid {
                     mut_found = true
-                    assert rt.panes[li].term.cols() == rect.width
-                    assert rt.panes[li].term.rows() == rect.height
+                    assert rt.panes[li].term.cols() == inner.width
+                    assert rt.panes[li].term.rows() == inner.height
                 }
             }
             assert mut_found
@@ -32,11 +31,11 @@ test "PTY and VT dimensions stay identical to tiled geometry after split and res
         let w2 = rt.model.windows[0]
         for pi in 0..w2.panes.len() {
             let pid = w2.panes[pi].id
-            let rect = w2.pane_rect(pid) ?? lugtty.model.Rect.empty()
+            let inner = lugtty.runtime.pane_inner_rect(w2, w2.panes[pi])
             for li in 0..rt.panes.len() {
                 if rt.panes[li].pane_id == pid {
-                    assert rt.panes[li].term.cols() == rect.width
-                    assert rt.panes[li].term.rows() == rect.height
+                    assert rt.panes[li].term.cols() == inner.width
+                    assert rt.panes[li].term.rows() == inner.height
                 }
             }
         }

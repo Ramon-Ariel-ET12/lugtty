@@ -22,55 +22,59 @@ Leader mode stays open across multiple actions. Its inactivity timeout starts on
 
 Actions that enter a persistent mode (`Resize`, `Move`, `Scroll`, `Search`, `Session Manager`, `Notifications`, `Prompt`, `Palette`) hand over control to that mode and are not affected by the Leader timeout.
 
-Default Leader bindings:
+Default Leader bindings mirror the local Zellij configuration (`Alt+Space` leader; no default Alt/Ctrl application chords are intercepted):
 
 | Key | Action |
 |---|---|
-| `\|` | Split columns |
-| `-` | Split rows |
+| `v` / `s` | Split columns (right) / split rows (down); `\|` / `-` remain legacy aliases |
 | `h` `j` `k` `l` / arrows | Focus pane directionally |
-| `Tab` / `Shift+Tab` | Next / previous pane |
+| `Tab` / `;` | Last/previous pane / next pane |
 | `z` | Zoom pane |
-| `f` | Toggle active pane tiled ↔ floating (repeating restores the previous split side/ratio) |
-| `p` | Pin floating pane |
-| `v` | Hide/show floating pane |
-| `o` | Raise floating pane |
-| `O` | Toggle modal floating pane |
+| `f` or `e` | Toggle active pane tiled ↔ floating (repeating restores the previous split side/ratio); `e` matches Zellij's embed/floating toggle |
+| `i` | Pin/unpin floating pane |
+| `u` | Toggle mouse mode |
 | `r` | Enter persistent Resize mode |
 | `m` | Enter persistent Move mode |
-| `[` | Enter Scroll mode |
-| `/` | Enter Search mode |
-| `n` | New tab |
-| `,` | Rename tab |
-| `t` | Rename pane |
-| `s` | Open Session Manager |
-| `N` | Open Notification history |
-| `:` | Command prompt |
-| `?` or `Space` | Command palette |
-| `x` | Close pane |
-| `X` | Close tab |
-| `d` | Detach |
-| `L` | Lock keyboard pass-through (Leader unlocks) |
+| `.` / `,` | Rename pane / rename tab |
+| `t` | New tab |
+| `n` / `p` | Next / previous tab |
+| `[` / `]` | Move tab left / right |
 | `1`–`9` | Select tab |
+| `b` / `/` | Enter Scroll mode / Search mode |
+| `d` / `o` | Detach / open Session Manager |
+| `a` | Keybinding help |
+| `N` | Open Notification history |
+| `:` / `?` | Command prompt / command palette |
+| `x` / `w` | Close pane / close tab |
+| `Ctrl+q` | Quit current session |
+| `L` | Lock keyboard pass-through (Leader unlocks) |
+| `Esc` or `Enter` | Leave Leader mode |
+
+Hide, modal, raise, tile, and notifications palette actions remain available through the command palette. User `bind` entries can override any default; `bind mode="normal" ...` adds direct chords without changing the defaults.
+
+### Pane cards and names
+
+Tiled panes render as rounded cards with a one-cell geometric divider between pane rectangles. Each card's top border shows its pane index, semantic pane icon, and pane title (initially the program title, updated from OSC title changes or `Leader .` rename). Resize mode highlights the divider being adjusted. Pane identity/name survives split, float/tile, move, rotation, and terminal resize.
 
 ### Resize mode
 
-Persistent until `Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` move the selected divider for tiled panes (Left/Up move the divider left/up, Right/Down move it right/down; only the two adjacent regions sharing that boundary change, and the opposite key restores previous geometry when not clamped by minimum sizes) or resize a floating pane. One-cell divider geometry is shared with mouse divider dragging. The status bar shows `RESIZE`.
+Persistent until `q`/`Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` grow the active pane on that side using the adjacent facing boundary (e.g. in a 3-column layout, `Left` on the middle pane moves its left boundary; at a viewport edge the resize inverts on the nearest boundary). `=` grows all touching borders and `-` shrinks them. Floating panes grow the named edge, or invert at a viewport edge. One-cell divider geometry is shared with mouse divider dragging. The status bar shows `RESIZE`.
 
 ### Move mode
 
-Persistent until `Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` move a focused floating pane (2 columns per horizontal step, 1 row per vertical step) or swap focused tiled panes. Pinned floats report that they are pinned. The status bar shows `MOVE`.
+Persistent until `q`/`Esc`/`Enter`; the configured Leader key also switches directly to Leader mode. Arrows or `h/j/k/l` move a focused floating pane (2 columns per horizontal step, 1 row per vertical step) or swap focused tiled panes with their neighbour in that direction. `n`/`Tab` rotates the active tiled pane to the next layout slot; `p` moves it to the previous slot. Pinned floats report that they are pinned. The status bar shows `MOVE`.
 
 ### Scroll mode
 
-Enter with `[` in Leader mode, the palette, or mouse wheel scrolling.
+Enter with `b` in Leader mode, the palette, or mouse wheel scrolling.
 
 - Arrows / `j` `k`: scroll by line
-- `PgUp` / `PgDn` / `b`: page
-- `g` / `G` / `Home` / `End`: top/bottom
+- `d` / `u`: half page down/up
+- `PgDn`/`Ctrl-F` and `PgUp`/`Ctrl-B`: page
+- `g` / `G` / `Home` / `End` / `Ctrl-G`: top/bottom
 - `v`: start keyboard selection; arrows extend; `y` or `Enter` copies via OSC 52
 - `/`: switch to Search
-- `Esc`: clear selection or exit and reset scroll
+- `q` / `Esc`: clear selection or exit and reset scroll
 
 The status mode indicator shows `SCROLL`; history offset/selection state is retained in the pane/selection model.
 
@@ -82,7 +86,7 @@ Enter with `/` in Leader mode. Type to search incrementally across visible rows 
 - `Ctrl-P`, Up, `Shift+Tab`: previous match
 - `Backspace`: edit query
 - `Ctrl-U`: clear query
-- `Esc`: exit
+- `Esc` (or `q` when the query is empty): exit
 
 Matches are highlighted with `search` and the current match with `search-current`; search highlighting is isolated to the connection that initiated it. The status mode indicator shows `SEARCH`.
 
@@ -92,7 +96,7 @@ Use `L` in Leader mode to pass keys through without normal bindings. `Alt+Space`
 
 ## Session Manager
 
-Open with `s` in Leader mode, through the command palette, or by clicking the mode/session segment in the status bar.
+Open with `o` in Leader mode, through the command palette, or by clicking the mode/session segment in the status bar.
 
 The single Session Manager replaces separate tabs/sessions/layouts menus:
 
@@ -109,11 +113,11 @@ Creating a session with an existing or invalid name shows an inline error in the
 
 ## Floating panes
 
-- `Leader + f` / `pane.toggle-float`: toggles the active pane between tiled and floating. Repeating returns it to its previous split side and ratio; the pane id, PTY process, scrollback, and contents are preserved.
+- `Leader + f` (or `e`) / `pane.toggle-float`: toggles the active pane between tiled and floating. Repeating returns it to its previous split side and ratio; the pane id, PTY process, scrollback, and contents are preserved.
 - `lugtty float` / `pane.float`: lower-level float-in-place action (idempotent if already floating).
 - `lugtty tile` / `pane.tile`: explicitly return a floating pane to the tiled layout; already tiled panes stay tiled.
 - `Leader + m` enters persistent Move mode; `Leader + r` enters persistent Resize mode.
-- Pin (`p`), hide (`v`), modal (`O`), raise (`o`) are available from Leader mode and the palette.
+- Pin (`i`) is in Leader mode; hide, modal, and raise are available from the palette. `u` toggles mouse mode.
 - Move a float with Move mode arrows or by dragging its title bar.
 - Resize a float with Resize mode or by dragging its edges/corners.
 - Geometry is constrained on creation, movement, resizing, and terminal resize: floats stay fully inside the terminal with a minimum card size (clamped for tiny terminals) so the title bar is always reachable.

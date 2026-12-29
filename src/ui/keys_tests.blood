@@ -39,6 +39,7 @@ test "keymap matches leader, prefix and configured bindings" {
 leader "Alt+Space"
 tmux-prefix "C-b"
 bind mode="normal" key="Alt+h" action="pane.focus-left"
+bind mode="normal" key="Alt+Left" action="pane.focus-left"
 bind mode="resize" key="H" action="pane.resize-left-5"
 """)?
     let km = lugtty.keys.KeyMap.new(cfg)
@@ -54,6 +55,26 @@ bind mode="resize" key="H" action="pane.resize-left-5"
     let alt_left = km.match_binding("normal", [27u8, 91u8, 49u8, 59u8, 51u8, 68u8])
     assert alt_left.action == .PaneFocusLeft
     assert alt_left.consumed == 6u64
+    // Default Leader bindings mirror the Zellij config; Normal has no default
+    // chord that would steal Alt/Ctrl keys from pane programs.
+    let plain = lugtty.keys.KeyMap.new(lugtty.config.parse("")?)
+    assert plain.match_binding("normal", [27u8, 104u8]).action == .None
+    assert plain.match_binding("lug", [102u8]).action == .PaneToggleFloat
+    assert plain.match_binding("lug", [118u8]).action == .PaneSplitColumns
+    assert plain.match_binding("lug", [115u8]).action == .PaneSplitRows
+    assert plain.match_binding("lug", [111u8]).action == .SessionManager
+    assert plain.match_binding("lug", [98u8]).action == .ModeScroll
+    assert plain.match_binding("lug", [59u8]).action == .PaneNext
+    assert plain.match_binding("lug", [9u8]).action == .PanePrev
+    assert plain.match_binding("lug", [46u8]).action == .RenamePane
+    assert plain.match_binding("lug", [17u8]).action == .SessionQuit
+    assert plain.match_binding("lug", [117u8]).action == .ToggleMouse
+    assert plain.match_binding("resize", [61u8]).action == .PaneResizeIncrease
+    assert plain.match_binding("resize", [45u8]).action == .PaneResizeDecrease
+    assert plain.match_binding("resize", [113u8]).action == .ModeNormal
+    assert plain.match_binding("move", [104u8]).action == .PaneSwapLeft
+    assert plain.match_binding("move", [110u8]).action == .PaneMoveNext
+    assert plain.match_binding("move", [112u8]).action == .PaneMovePrev
 }
 
 test "keymap reports partial prefixes for escape sequences" {
@@ -61,7 +82,9 @@ test "keymap reports partial prefixes for escape sequences" {
     let km = lugtty.keys.KeyMap.new(cfg)
     let m = km.match_binding("normal", [27u8, 91u8, 49u8])
     assert m.action == .None
-    assert m.needs_more
+    assert !m.needs_more
+    // Alt+Space leader starts with ESC, so a lone ESC may still become the
+    // leader; a mismatched ESC+key is forwarded to the pane immediately.
     assert km.needs_more_normal([27u8])
     assert !km.needs_more_normal([27u8, 104u8])
 }

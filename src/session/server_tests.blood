@@ -375,3 +375,43 @@ test "duplicate session names are rejected without changing state" {
     assert resp.contains("already exists")
     assert s.sessions.len() == 1u64
 }
+
+test "server singleton lock prevents duplicate server takeover" {
+    provide { std.sys.Host, std.os.Libc } {
+        let path = "/tmp/lugtty-lock-test-${std.perf.now_ns()}.lock"
+        let first = lugtty.paths.try_lock_path(path)
+        assert first is .Some(_)
+        let second = lugtty.paths.try_lock_path(path)
+        assert second is .None
+        match first {
+            .Some(raw) => lugtty.paths.release_lock_raw(raw),
+            .None => (),
+        }
+        let third = lugtty.paths.try_lock_path(path)
+        assert third is .Some(_)
+        match third {
+            .Some(raw) => lugtty.paths.release_lock_raw(raw),
+            .None => (),
+        }
+        std.os.unlink_quiet(path)
+    }
+}
+
+test "move_window reorders tabs within the owning session" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let w2 = lugtty.server.create_window(mut s, .Some(created.session), "logs", "", "")?
+    assert s.sessions[0].window_ids[0u64] == created.window
+    assert s.sessions[0].window_ids[1u64] == w2.window
+    let moved = lugtty.server.move_window(mut s, w2.window, true)?
+    assert moved == w2.window
+    assert s.sessions[0].window_ids[0u64] == w2.window
+    assert s.sessions[0].window_ids[1u64] == created.window
+    // Moving past the left edge is a no-op, not an error or wrap.
+    assert lugtty.server.move_window(mut s, w2.window, true)? == w2.window
+    assert s.sessions[0].window_ids[0u64] == w2.window
+    assert lugtty.server.move_window(mut s, w2.window, false)? == w2.window
+    assert s.sessions[0].window_ids[0u64] == created.window
+    assert s.sessions[0].window_ids[1u64] == w2.window
+    assert s.sessions[0].active_window == w2.window
+}

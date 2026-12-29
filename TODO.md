@@ -9,6 +9,7 @@ Items are marked complete only after their acceptance tests pass. Blockers are r
 - [x] Close only the exited pane when siblings exist; close its tab when last pane; close its session when last tab.
 - [x] Migrate attached clients to another session when one closes, or detach cleanly and restore terminals when none remain.
 - [x] Resolve PTY EOF and waitpid exit status without races; keep failure exits visible.
+- [x] Enforce single-server ownership per runtime dir with `lugtty.lock` so concurrent/duplicate server startup cannot unlink or steal a live socket (verified with concurrent `new` race and second-server attempt).
 - [x] Auto-shutdown server after last session closes; release PTYs, fds, poll registrations, sockets, and stale socket files.
 - [x] Never auto-recreate `main` after final explicit close; still allow deliberate new/attach-or-create to start a server.
 - [x] Make last-session shutdown safe against concurrent create/attach requests.
@@ -60,6 +61,7 @@ Items are marked complete only after their acceptance tests pass. Blockers are r
 
 - [x] Study Zellij resizing behavior (stacked/directional/adjacent boundaries) and map onto Lugtty's layout model.
 - [x] Implement local adjacent-boundary resize: adjust only the directly adjacent pane or subtree across selected boundary; preserve unrelated panes.
+- [x] Select the facing adjacent boundary in nested layouts (3-column middle `h`/`l` test) and invert on viewport edges, matching Zellij directional behavior.
 - [x] Make h/j/k/l direction semantics consistent and reversible; inverse operation restores geometry when not clamped.
 - [x] Enforce one-cell divider geometry consistently in both orientations; no padding gaps, overlap, unused gaps, or fractional coords.
 - [x] Keep rounded corners purely visual; geometry stays integer and shared by renderer and PTY sizing.
@@ -78,7 +80,7 @@ Items are marked complete only after their acceptance tests pass. Blockers are r
 - [x] Keep status bar restrained (plain text, no icons).
 - [x] Choose efficient Blood icon representation (centralized static glyph functions with ASCII fallback; no runtime allocation in render paths).
 - [x] Preserve Nerd Font glyphs and ASCII fallback; validate cell widths.
-- [x] Apply rounded-card system coherently to overlays/floats while tiled panes use clean geometry borders.
+- [x] Apply rounded-card system coherently to tiled panes, floats, and overlays; pane cards show pane index/name and semantic icon, with Resize-only divider highlighting.
 - [x] Verify JetBrains Mono Nerd Font rendering and ASCII fallback.
 
 ## Dynamic color assignment
@@ -112,5 +114,6 @@ Items are marked complete only after their acceptance tests pass. Blockers are r
 ## Notes
 
 - No blockers.
-- Live Kitty coverage: plain status bar order/cwd/git/tabs/process/session, custom transparent theme with explicit pane colors, searchable palette with floating discovery and execution, global Leader from Resize/Move/Search/Notifications/Session Manager, floating toggle/move/resize, keyboard and mouse tiled resizing with one-cell dividers, auto-close on successful pane exit, failure pane retained, notification stacking/history, inline duplicate-session error, ASCII icon fallback, last-session detach and server shutdown with socket cleanup.
-- Coverage limits: 6/8-pane layouts and very narrow terminal rendering were verified by automated geometry/status tests rather than screenshots; heavy benchmark rows are single-run measurements documented in README.
+- Live Kitty coverage: plain status bar order/cwd/git/tabs/process/session, custom transparent theme with explicit pane colors, tiled rounded pane cards with index/name + rename (`.`), searchable palette with floating discovery and execution, global Leader from Resize/Move/Search/Notifications/Session Manager, floating toggle/move/resize, keyboard and mouse tiled resizing with Resize divider highlight, Move-mode rotation (`n`), auto-close on successful pane exit with client migration, failure pane retained plus error toast/history (`N`), inline duplicate-session error, ASCII icon fallback, last-session detach and server shutdown with socket cleanup.
+- Coverage limits: 6/8-pane layouts and very narrow terminal rendering were verified by automated geometry/status tests rather than screenshots; scaling, heavy-output and memory benchmark rows are single-run measurements documented in README.
+- Benchmark methodology correction: the 8-pane high-output test was changed from an interactive-shell loop (which measured shell loop overhead) to the same external `seq 1 30000` command in a 1-tab 4x2 layout for all three tools, waiting for markers via each control plane; memory workload uses the same 32 MiB Python child in an existing shell pane for all three.

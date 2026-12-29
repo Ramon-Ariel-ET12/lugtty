@@ -149,6 +149,7 @@ pub struct Runtime {
     pub last_notify_key: str,
     pub last_notify_ns: u64,
     pub listener_raw: i32,
+    pub lock_raw: i32,
     pub poller: std.sys.Poller,
     pub token_seq: u64,
     pub socket_path: str,
@@ -654,14 +655,11 @@ pub fn resolve_shell(cfg: lugtty.config.Config) -> str needs { std.sys.Env } {
     "/bin/sh"
 }
 
-priv fn pane_inner_rect(w: lugtty.model.Window, pane: lugtty.model.Pane) -> lugtty.model.Rect {
+/// Terminal content rectangle inside a pane card. Every pane (tiled or
+/// floating) draws a one-cell frame with its name in the title bar; the PTY,
+/// VT renderer, mouse mapping and geometry tests all use this same inset.
+pub fn pane_inner_rect(w: lugtty.model.Window, pane: lugtty.model.Pane) -> lugtty.model.Rect {
     let r = w.pane_rect(pane.id) ?? lugtty.model.Rect.empty()
-    // Tiled panes use the shared one-cell divider grid directly: their PTY
-    // occupies the full allocated rectangle with no per-pane border inset.
-    // Floating panes remain rounded cards with a 1-cell frame.
-    if !pane.floating {
-        return r
-    }
     if r.width >= 4u64 && r.height >= 3u64 {
         return lugtty.model.Rect { x: r.x + 1u64, y: r.y + 1u64, width: r.width - 2u64, height: r.height - 2u64 }
     }
@@ -1189,10 +1187,9 @@ priv fn pane_title_text(w: lugtty.model.Window, pi: u64, icons: lugtty.icons.Sty
         .Some(code) => if code == 0 { " [done]" } else { " [exit ${code}]" },
         .None => "",
     }
-    // Grid glyph for tiled pane arrangements; a terminal pane is not the
-    // terminal application icon.
+    // Semantic marker plus visible pane index and user-editable pane name.
     let marker = if p.floating { lugtty.icons.floating(icons) } else { lugtty.icons.tiled(icons) }
-    "${marker} ${p.title}${extra}"
+    "${marker} ${pi + 1u64}:${p.title}${extra}"
 }
 
 priv fn border_h_char(kind: lugtty.frame.BorderStyle) -> u32 {
@@ -1410,14 +1407,27 @@ priv fn draw_tiled_pane(mut f: lugtty.frame.Frame, rt: Runtime, ci: u64, wi: u64
     let w = rt.model.windows[wi]
     let p = w.panes[pi]
     let r = w.pane_rect(p.id) ?? lugtty.model.Rect.empty()
-    if r.width == 0u64 || r.height == 0u64 {
+    if r.width < 2u64 || r.height < 2u64 {
         return
     }
     let bg = if theme.card_bg.is_default() { theme.bg } else { theme.card_bg }
+    let accent_color = pane_accent_color(rt, theme, p.id)
+    let border_color = if active { theme.border_active } else { accent_color }
     f.fill(r.x, r.y, r.width, r.height, 32u32, theme.filled(theme.fg, bg))
-    // Tiled content occupies the full geometry rect. Separators are painted
-    // once by draw_gap_lines (one cell wide); no card border is nested inside
-    // the allocation, so horizontal/vertical spacing stays identical.
+    f.draw_box_kind(r.x, r.y, r.width, r.height, theme.filled(border_color, bg), theme.border_style)
+    if r.width >= 8u64 && r.height >= 2u64 {
+        let hz = border_h_char(theme.border_style)
+        if theme.border_style != .None {
+            f.put(r.x + 1u64, r.y, hz, theme.filled(border_color, bg))
+        }
+        let title_style = if active {
+            lugtty.frame.style_bold(theme.filled(theme.accent, bg))
+        } else {
+            theme.filled(accent_color, bg)
+        }
+        let title = " ${pane_title_text(w, pi, rt.icons)} "
+        let _ = f.put_text_clipped(r.x + 2u64, r.y, r.width - 4u64, title, title_style)
+    }
     let inner = pane_inner_rect(w, p)
     draw_term_into(mut f, rt, ci, p.id, inner, active, allow_cursor, theme)
 }
@@ -1614,7 +1624,22 @@ priv fn launch_git_probe(mut rt: Runtime, cwd: str) needs { std.sys.Fs, std.sys.
 /// Asynchronous Git context for the active pane working directory. A detached
 /// probe runs only on cwd changes, command completions or the configured refresh
 /// interval; rendering only reads the cached branch/dirty fields.
+priv fn has_attached_view(rt: Runtime) -> bool {
+    for i in 0..rt.conns.len() {
+        if rt.conns[i].kind == KIND_ATTACH && !rt.conns[i].detach_requested {
+            return true
+        }
+    }
+    false
+}
+
 priv fn refresh_git_context(mut rt: Runtime) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    // Git/cwd probing only feeds the status line. Headless automation servers
+    // (JSON-RPC only) skip the stat/readlink/git work entirely; an attaching
+    // client marks context dirty and gets a fresh probe on the next tick.
+    if !has_attached_view(rt) {
+        return
+    }
     let sid = active_session_for_git(rt)
     if sid == 0u64 {
         if rt.cwd_display.len() > 0 {
@@ -2314,7 +2339,12 @@ priv fn build_frame(rt: Runtime, ci: u64) -> lugtty.frame.Frame {
             let active = p.id == w.active_pane
             draw_tiled_pane(mut f, rt, ci, wi, pi, active, allow_cursor, th)
         }
-        draw_gap_lines(mut f, rt, wi, th)
+        // The one-cell gap between cards stays quiet in normal use; Resize
+        // mode highlights the active boundary so keyboard/mouse resizing has
+        // a clear target without cluttering the layout with extra borders.
+        if rt.conns[ci].ui == .Resize {
+            draw_gap_lines(mut f, rt, wi, th)
+        }
         // Floating panes in z-order.
         let done = Vec.new<u64>()
         let float_count = w.floating_count()
@@ -2490,9 +2520,14 @@ priv fn handle_pane_readable(mut rt: Runtime, lpi: u64) needs { pty.PtySys, std.
         for ev in move evs {
             process_pane_event(mut rt, lpi, ev)
         }
-        rt.panes[lpi].last_output_ns = std.perf.now_ns()
+        let now_ns = std.perf.now_ns()
+        rt.panes[lpi].last_output_ns = now_ns
         rt.proc_dirty = true
-        rt.git_cwd_dirty = true
+        // Cwd can change while a command runs (cd), but probing /proc on
+        // every PTY chunk is hot-path noise; refresh at most every 100 ms.
+        if !rt.git_cwd_dirty && now_ns > rt.git_cwd_checked_ns + 100_000_000u64 {
+            rt.git_cwd_dirty = true
+        }
         rt.needs_render = true
         chunks += 1u64
     }
@@ -2579,22 +2614,28 @@ priv fn open_menu(mut rt: Runtime, ci: u64, kind: lugtty.runtime.MenuKind) {
         refresh_palette(mut rt, ci)
     } else {
         let items = Vec.new<MenuItem>()
-        items.push(item("Alt+Space", "enter/leave Leader mode", 0u8, .None, 0u64, ""))
-        items.push(item("| / -", "split columns / rows", 0u8, .None, 0u64, ""))
+        items.push(item("Alt+Space", "enter Leader mode (works from every mode)", 0u8, .None, 0u64, ""))
+        items.push(item("v / s", "split columns (right) / rows (down)", 0u8, .None, 0u64, ""))
         items.push(item("h/j/k/l or arrows", "focus pane directionally", 0u8, .None, 0u64, ""))
-        items.push(item("Tab / Shift+Tab", "next / previous pane", 0u8, .None, 0u64, ""))
+        items.push(item("Tab / ;", "last pane / next pane", 0u8, .None, 0u64, ""))
         items.push(item("z", "zoom / unzoom pane", 0u8, .None, 0u64, ""))
-        items.push(item("x / X", "close pane / close tab", 0u8, .None, 0u64, ""))
+        items.push(item("x / w", "close pane / close tab", 0u8, .None, 0u64, ""))
         items.push(item("r / m", "resize mode / move mode", 0u8, .None, 0u64, ""))
-        items.push(item("f", "toggle active pane floating/tiled", 0u8, .None, 0u64, ""))
-        items.push(item("p / v / O / o", "pin / hide / modal / raise float", 0u8, .None, 0u64, ""))
-        items.push(item("[ / /", "scroll mode / search mode", 0u8, .None, 0u64, ""))
-        items.push(item("v / y in scroll", "select text / copy selection", 0u8, .None, 0u64, ""))
-        items.push(item("n / ,", "new tab / rename tab", 0u8, .None, 0u64, ""))
-        items.push(item("s", "session manager", 0u8, .None, 0u64, ""))
-        items.push(item("N", "notification history", 0u8, .None, 0u64, ""))
-        items.push(item(": / ?", "command prompt / command palette", 0u8, .None, 0u64, ""))
+        items.push(item("f or e", "toggle active pane floating/tiled", 0u8, .None, 0u64, ""))
+        items.push(item("i / u", "pin float / toggle mouse mode", 0u8, .None, 0u64, ""))
+        items.push(item("b / /", "scroll mode / search mode", 0u8, .None, 0u64, ""))
+        items.push(item("t / n / p", "new tab / next tab / previous tab", 0u8, .None, 0u64, ""))
+        items.push(item("[ / ]", "move tab left / right", 0u8, .None, 0u64, ""))
+        items.push(item("1-9 / ,", "select tab / rename tab", 0u8, .None, 0u64, ""))
+        items.push(item(".", "rename pane", 0u8, .None, 0u64, ""))
+        items.push(item("o", "session manager", 0u8, .None, 0u64, ""))
+        items.push(item("d / Ctrl+q", "detach / quit current session", 0u8, .None, 0u64, ""))
+        items.push(item("a", "keybinding help", 0u8, .None, 0u64, ""))
+        items.push(item("N / : / ?", "notifications / prompt / palette", 0u8, .None, 0u64, ""))
         items.push(item("L", "lock keyboard passthrough (Leader unlocks)", 0u8, .None, 0u64, ""))
+        items.push(item("resize", "h/j/k/l grow that side; = / - grow/shrink all; q exits", 0u8, .None, 0u64, ""))
+        items.push(item("move", "h/j/k/l swap pane side; n / p rotate; q exits", 0u8, .None, 0u64, ""))
+        items.push(item("scroll", "j/k lines, d/u half, PgUp/PgDn, g/G, / search, v+y copy, q", 0u8, .None, 0u64, ""))
         items.push(item("mouse", "click tabs/panes, drag select/resize, wheel scroll", 0u8, .None, 0u64, ""))
         rt.conns[ci].menu_items = items
     }
@@ -2759,6 +2800,7 @@ priv fn open_manager(mut rt: Runtime, ci: u64) needs { std.sys.Env, std.sys.Fs }
 
 priv fn close_manager(mut rt: Runtime, ci: u64) {
     rt.conns[ci].ui = .Normal
+    rt.conns[ci].manager_error = ""
     rt.needs_render = true
 }
 
@@ -3445,6 +3487,43 @@ priv fn perform_action(mut rt: Runtime, ci: u64, action: lugtty.keys.Action) nee
                 rt.needs_render = true
             }
         },
+        .PaneResizeIncrease | .PaneResizeDecrease => {
+            let increase = action == .PaneResizeIncrease
+            if session_window(rt, session_id) is .Some(wi) {
+                let changed = rt.model.windows[wi].resize_active_uniform(increase, 5u64)
+                if changed {
+                    rt.model.event_seq += 1
+                }
+                sync_pane_sizes(mut rt)
+                rt.needs_render = true
+            }
+        },
+        .PaneSwapLeft | .PaneSwapRight | .PaneSwapUp | .PaneSwapDown => {
+            let dir = if action == .PaneSwapLeft {
+                lugtty.model.Direction.Left
+            } else if action == .PaneSwapRight {
+                lugtty.model.Direction.Right
+            } else if action == .PaneSwapUp {
+                lugtty.model.Direction.Up
+            } else {
+                lugtty.model.Direction.Down
+            };
+            swap_pane_dir(mut rt, ci, dir)
+        },
+        .PaneMoveNext | .PaneMovePrev => {
+            if session_window(rt, session_id) is .Some(wi) {
+                let _ = rt.model.windows[wi].swap_active_order(action == .PaneMoveNext)
+                rt.model.event_seq += 1
+                sync_pane_sizes(mut rt)
+                mark_context_dirty(mut rt)
+                rt.needs_render = true
+            }
+        },
+        .ToggleMouse => {
+            rt.config.mouse = !rt.config.mouse
+            set_message(mut rt, ci, if rt.config.mouse { "mouse enabled" } else { "mouse disabled" })
+            rt.needs_render = true
+        },
         .WindowNew => {
             let created = try {
                 lugtty.server.create_window(mut rt.model, .Some(session_id), "shell", "", "")?
@@ -3467,6 +3546,19 @@ priv fn perform_action(mut rt: Runtime, ci: u64, action: lugtty.keys.Action) nee
             } catch {
                 err => set_message(mut rt, ci, err.message()),
             };
+            sync_pane_sizes(mut rt)
+            mark_context_dirty(mut rt)
+            rt.needs_render = true
+        },
+        .WindowMoveLeft | .WindowMoveRight => {
+            if session_window(rt, session_id) is .Some(wi) {
+                let wid = rt.model.windows[wi].id
+                try {
+                    let _ = lugtty.server.move_window(mut rt.model, wid, action == .WindowMoveLeft)?
+                } catch {
+                    err => set_message(mut rt, ci, err.message()),
+                };
+            }
             rt.needs_render = true
         },
         .WindowSelect(index) => {
@@ -3490,6 +3582,9 @@ priv fn perform_action(mut rt: Runtime, ci: u64, action: lugtty.keys.Action) nee
         .SessionDetach => {
             rt.conns[ci].detach_requested = true
             rt.conns[ci].force_render = true
+        },
+        .SessionQuit => {
+            kill_session_live(mut rt, ci, session_id)
         },
     }
 }
@@ -3547,6 +3642,14 @@ priv fn scroll_active_pane(mut rt: Runtime, ci: u64, dir: str, amount: u64) {
         rt.panes[lpi].term.scroll(.Delta(n.to_i64()))
     } else if dir == "down" {
         let n = if amount < 1 { 1 } else { amount }
+        rt.panes[lpi].term.scroll(.Delta((0i64 - n.to_i64())))
+    } else if dir == "half-up" {
+        let rows = rt.panes[lpi].term.rows()
+        let n = if rows > 2u64 { rows / 2u64 } else { 1u64 }
+        rt.panes[lpi].term.scroll(.Delta(n.to_i64()))
+    } else if dir == "half-down" {
+        let rows = rt.panes[lpi].term.rows()
+        let n = if rows > 2u64 { rows / 2u64 } else { 1u64 }
         rt.panes[lpi].term.scroll(.Delta((0i64 - n.to_i64())))
     } else if dir == "page-up" {
         rt.panes[lpi].term.scroll(.PageUp)
@@ -3840,10 +3943,12 @@ priv fn scroll_step(mut rt: Runtime, ci: u64) -> bool needs { pty.PtySys, std.os
         .Right | .Text(108) => {
             if rt.conns[ci].selection_active { move_keyboard_selection(mut rt, ci, 0i64, 1i64) }
         },
-        .PageUp | .Text(98) => scroll_active_pane(mut rt, ci, "page-up", 1u64),
-        .PageDown => scroll_active_pane(mut rt, ci, "page-down", 1u64),
+        .PageUp | .Ctrl(98) => scroll_active_pane(mut rt, ci, "page-up", 1u64),
+        .PageDown | .Ctrl(102) => scroll_active_pane(mut rt, ci, "page-down", 1u64),
+        .Text(100) => scroll_active_pane(mut rt, ci, "half-down", 1u64),
+        .Text(117) => scroll_active_pane(mut rt, ci, "half-up", 1u64),
         .Home | .Text(103) => scroll_active_pane(mut rt, ci, "top", 1u64),
-        .End | .Text(71) => scroll_active_pane(mut rt, ci, "bottom", 1u64),
+        .End | .Text(71) | .Ctrl(103) => scroll_active_pane(mut rt, ci, "bottom", 1u64),
         _ => (),
     }
     true
@@ -3857,6 +3962,7 @@ priv fn search_mode_step(mut rt: Runtime, ci: u64) -> bool needs { pty.PtySys, s
     consume_pending(mut rt, ci, pk.used)
     match pk.key {
         .Escape => exit_search_mode(mut rt, ci),
+        .Text(113) if rt.conns[ci].search_query.len() == 0u64 => exit_search_mode(mut rt, ci),
         .Backspace => {
             let t = rt.conns[ci].search_query.clone()
             if t.len() > 0u64 {
@@ -3984,100 +4090,33 @@ priv fn normal_step(mut rt: Runtime, ci: u64) -> u8 needs { pty.PtySys, std.os.L
     return 1u8
 }
 
-priv fn handle_lug_key(mut rt: Runtime, ci: u64, key: lugtty.keys.Key) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
-    match key {
-        .Escape => perform_action(mut rt, ci, .ModeNormal),
-        .Ctrl(32) => perform_action(mut rt, ci, .ModeNormal),
-        .Text(124) => perform_action(mut rt, ci, .PaneSplitColumns),
-        .Text(45) => perform_action(mut rt, ci, .PaneSplitRows),
-        .Text(104) | .Left | .AltLeft => perform_action(mut rt, ci, .PaneFocusLeft),
-        .Text(108) | .Right | .AltRight => perform_action(mut rt, ci, .PaneFocusRight),
-        .Text(107) | .Up | .AltUp => perform_action(mut rt, ci, .PaneFocusUp),
-        .Text(106) | .Down | .AltDown => perform_action(mut rt, ci, .PaneFocusDown),
-        .Tab => perform_action(mut rt, ci, .PaneNext),
-        .BackTab => perform_action(mut rt, ci, .PanePrev),
-        .Text(122) => perform_action(mut rt, ci, .PaneZoom),
-        .Text(120) => perform_action(mut rt, ci, .PaneClose),
-        .Text(88) => perform_action(mut rt, ci, .WindowClose),
-        .Text(102) => perform_action(mut rt, ci, .PaneToggleFloat),
-        .Text(112) => perform_action(mut rt, ci, .PanePin),
-        .Text(118) => perform_action(mut rt, ci, .PaneHide),
-        .Text(111) => perform_action(mut rt, ci, .PaneRaise),
-        .Text(79) => perform_action(mut rt, ci, .PaneModal),
-        .Text(114) => perform_action(mut rt, ci, .ModeResize),
-        .Text(109) => perform_action(mut rt, ci, .ModeMove),
-        .Text(110) => perform_action(mut rt, ci, .WindowNew),
-        .Text(44) => perform_action(mut rt, ci, .RenameWindow),
-        .Text(116) => perform_action(mut rt, ci, .RenamePane),
-        .Text(115) => perform_action(mut rt, ci, .SessionManager),
-        .Text(78) => perform_action(mut rt, ci, .NotificationsHistory),
-        .Text(91) => perform_action(mut rt, ci, .ModeScroll),
-        .Text(47) => perform_action(mut rt, ci, .ModeSearch),
-        .Text(100) => perform_action(mut rt, ci, .SessionDetach),
-        .Text(58) => perform_action(mut rt, ci, .CommandPrompt),
-        .Text(63) | .Text(32) => perform_action(mut rt, ci, .CommandPalette),
-        .Text(76) => perform_action(mut rt, ci, .ModeLock),
-        .Text(49) => perform_action(mut rt, ci, .WindowSelect(1)),
-        .Text(50) => perform_action(mut rt, ci, .WindowSelect(2)),
-        .Text(51) => perform_action(mut rt, ci, .WindowSelect(3)),
-        .Text(52) => perform_action(mut rt, ci, .WindowSelect(4)),
-        .Text(53) => perform_action(mut rt, ci, .WindowSelect(5)),
-        .Text(54) => perform_action(mut rt, ci, .WindowSelect(6)),
-        .Text(55) => perform_action(mut rt, ci, .WindowSelect(7)),
-        .Text(56) => perform_action(mut rt, ci, .WindowSelect(8)),
-        .Text(57) => perform_action(mut rt, ci, .WindowSelect(9)),
-        _ => {
-            // An unrecognized leader sequence cancels leader mode predictably.
-            perform_action(mut rt, ci, .ModeNormal)
-        },
-    }
-}
-
 priv fn lug_step(mut rt: Runtime, ci: u64) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
     let n = rt.conns[ci].key_pending.len()
     if n == 0 {
+        return false
+    }
+    // Match the centralized leader binding table (defaults mirror the Zellij
+    // config; user `bind mode="lug"` entries override by sequence length/last
+    // definition). Multi-byte arrow/escape sequences are matched raw so
+    // partial prefixes wait for completion.
+    let m = rt.km.match_binding("lug", rt.conns[ci].key_pending.view_of())
+    if m.action != .None && m.consumed > 0u64 {
+        consume_pending(mut rt, ci, m.consumed)
+        perform_action(mut rt, ci, m.action)
+        after_leader_action(mut rt, ci)
+        return true
+    }
+    if m.needs_more {
         return false
     }
     let pk = match lugtty.keys.parse_key(rt.conns[ci].key_pending.view_of()) {
         .Some(v) => v,
         .None => return false,
     }
-    // Match configured Lug-mode bindings against exactly the parsed token.
-    for i in 0..rt.km.lug.len() {
-        let b = rt.km.lug[i]
-        if b.seq.len() == pk.used && lugtty.keys.starts_with_bytes(rt.conns[ci].key_pending.view_of(), b.seq) {
-            consume_pending(mut rt, ci, pk.used)
-            perform_action(mut rt, ci, b.action)
-            after_leader_action(mut rt, ci)
-            return true
-        }
-    }
     consume_pending(mut rt, ci, pk.used)
-    handle_lug_key(mut rt, ci, pk.key)
-    after_leader_action(mut rt, ci)
+    // An unrecognized leader sequence cancels leader mode predictably.
+    perform_action(mut rt, ci, .ModeNormal)
     return true
-}
-
-priv fn mask_modal_key(mut rt: Runtime, ci: u64, key: lugtty.keys.Key) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
-    match key {
-        .Escape | .Enter => perform_action(mut rt, ci, .ModeNormal),
-        .Left | .Text(104) => perform_action(mut rt, ci, .PaneResizeLeft),
-        .Right | .Text(108) => perform_action(mut rt, ci, .PaneResizeRight),
-        .Up | .Text(107) => perform_action(mut rt, ci, .PaneResizeUp),
-        .Down | .Text(106) => perform_action(mut rt, ci, .PaneResizeDown),
-        _ => (),
-    }
-}
-
-priv fn move_modal_key(mut rt: Runtime, ci: u64, key: lugtty.keys.Key) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
-    match key {
-        .Escape | .Enter => perform_action(mut rt, ci, .ModeNormal),
-        .Left | .Text(104) => swap_pane_dir(mut rt, ci, .Left),
-        .Right | .Text(108) => swap_pane_dir(mut rt, ci, .Right),
-        .Up | .Text(107) => swap_pane_dir(mut rt, ci, .Up),
-        .Down | .Text(106) => swap_pane_dir(mut rt, ci, .Down),
-        _ => (),
-    }
 }
 
 priv fn swap_pane_dir(mut rt: Runtime, ci: u64, dir: lugtty.model.Direction) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
@@ -4091,7 +4130,7 @@ priv fn swap_pane_dir(mut rt: Runtime, ci: u64, dir: lugtty.model.Direction) nee
         let step = if dir == .Left || dir == .Right { 2u64 } else { 1u64 }
         let moved = rt.model.windows[wi].move_active_float(dir, step)
         if !moved && rt.model.windows[wi].pane_index(active) is .Some(pi2) && rt.model.windows[wi].panes[pi2].pinned {
-            set_message(mut rt, ci, "floating pane is pinned; unpin with p to move it")
+            set_message(mut rt, ci, "floating pane is pinned; unpin with i to move it")
         }
         rt.needs_render = true
         return
@@ -4103,22 +4142,38 @@ priv fn swap_pane_dir(mut rt: Runtime, ci: u64, dir: lugtty.model.Direction) nee
 }
 
 priv fn resize_step(mut rt: Runtime, ci: u64) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
+    let m = rt.km.match_binding("resize", rt.conns[ci].key_pending.view_of())
+    if m.action != .None && m.consumed > 0u64 {
+        consume_pending(mut rt, ci, m.consumed)
+        perform_action(mut rt, ci, m.action)
+        return true
+    }
+    if m.needs_more {
+        return false
+    }
     let pk = match lugtty.keys.parse_key(rt.conns[ci].key_pending.view_of()) {
         .Some(v) => v,
         .None => return false,
     }
     consume_pending(mut rt, ci, pk.used)
-    mask_modal_key(mut rt, ci, pk.key)
     true
 }
 
 priv fn move_step(mut rt: Runtime, ci: u64) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Env } {
+    let m = rt.km.match_binding("move", rt.conns[ci].key_pending.view_of())
+    if m.action != .None && m.consumed > 0u64 {
+        consume_pending(mut rt, ci, m.consumed)
+        perform_action(mut rt, ci, m.action)
+        return true
+    }
+    if m.needs_more {
+        return false
+    }
     let pk = match lugtty.keys.parse_key(rt.conns[ci].key_pending.view_of()) {
         .Some(v) => v,
         .None => return false,
     }
     consume_pending(mut rt, ci, pk.used)
-    move_modal_key(mut rt, ci, pk.key)
     true
 }
 
@@ -6019,7 +6074,7 @@ priv fn cleanup_detached_conns(mut rt: Runtime) needs { pty.PtySys, std.os.Libc,
 // Server loop
 // ---------------------------------------------------------------------------
 
-priv fn runtime_shutdown(move rt: Runtime) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+priv fn runtime_shutdown(move rt: Runtime) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
     for i in 0..rt.conns.len() {
         if rt.conns[i].kind == KIND_ATTACH && rt.conns[i].fd >= 0 {
             let hdr = lugtty.protocol.FrameHeader { channel: 0u64, kind: .Close, length: 0u64 }
@@ -6041,6 +6096,7 @@ priv fn runtime_shutdown(move rt: Runtime) needs { pty.PtySys, std.os.Libc, std.
     }
     close_raw(rt.listener_raw)
     std.os.unlink_quiet(rt.socket_path)
+    lugtty.paths.release_lock_raw(rt.lock_raw)
 }
 
 /// Creates a live runtime without a listener. Used by integration tests and
@@ -6090,6 +6146,7 @@ pub fn runtime_new(move cfg: lugtty.config.Config) -> Runtime needs { std.sys.Po
         last_notify_key: "",
         last_notify_ns: 0u64,
         listener_raw: -1i32,
+        lock_raw: -1i32,
         poller,
         token_seq: 10u64,
         socket_path: "",
@@ -6153,7 +6210,7 @@ pub fn runtime_pump(mut rt: Runtime, timeout_ns: u64) needs { pty.PtySys, std.os
 }
 
 /// Releases all panes, sockets and poller resources owned by a runtime.
-pub fn runtime_close(move rt: Runtime) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+pub fn runtime_close(move rt: Runtime) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
     runtime_shutdown(move rt)
 }
 
@@ -6162,12 +6219,20 @@ pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sy
     let km = lugtty.keys.KeyMap.new(cfg)
     let icons = lugtty.icons.resolve(cfg.icons)
     lugtty.paths.ensure_runtime_dir()
+    // Single-instance ownership is tied to a dedicated lock file, never to
+    // unlinking the socket path: a second server exits quietly instead of
+    // stealing a live server's socket and silently starting with empty state.
+    let lock_raw = match lugtty.paths.try_lock_server() {
+        .Some(raw) => raw,
+        .None => return 0u8,
+    }
     let path = lugtty.paths.socket_path()
     std.os.unlink_quiet(path)
     let listener_fd = try {
         std.sys.Unix.listen(path, 32)?
     } catch {
         std.sys.IoError { .. } => {
+            lugtty.paths.release_lock_raw(lock_raw)
             std.sys.Stdio.eprintln("lugtty: cannot listen on ${path}")
             return 1u8
         }
@@ -6182,6 +6247,7 @@ pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sy
     if !nonblock {
         close_raw(listener_raw)
         std.os.unlink_quiet(path)
+        lugtty.paths.release_lock_raw(lock_raw)
         std.sys.Stdio.eprintln("lugtty: cannot configure listener")
         return 1u8
     }
@@ -6191,6 +6257,7 @@ pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sy
         std.sys.IoError { .. } => {
             close_raw(listener_raw)
             std.os.unlink_quiet(path)
+            lugtty.paths.release_lock_raw(lock_raw)
             std.sys.Stdio.eprintln("lugtty: cannot create poller")
             return 1u8
         }
@@ -6208,6 +6275,7 @@ pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sy
         last_notify_key: "",
         last_notify_ns: 0u64,
         listener_raw,
+        lock_raw,
         poller,
         token_seq: 10u64,
         socket_path: path.clone(),

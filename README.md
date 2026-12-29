@@ -12,7 +12,7 @@ lugtty is a from-scratch terminal multiplexer. A small background server owns yo
 - **Modes are visible.** `Alt+Space` opens Leader mode from every Lugtty-managed mode. The status bar is a plain single line: mode, Git branch, working directory, flexible tab strip, running-process count, and session name. There is no status-bar card, border, hint row, or log row.
 - **Floating panes are first-class.** `Leader + f` toggles the active pane between tiled and floating, returning it to its previous split. Move it in Move mode or with the mouse, resize it in Resize mode or from its edges/corners, pin it, hide it, or make it modal — the process and terminal content stay intact.
 - **Sessions are manageable.** One Session Manager brings sessions, tabs, panes, and layout files together with keyboard and mouse navigation.
-- **Terminal UI that respects your terminal.** Transparent by default, one-cell tiled divider geometry, rounded cards for floating panes and overlays, deterministic pane accent colors, a semantic palette, and restrained Nerd Font icons with an ASCII fallback.
+- **Terminal UI that respects your terminal.** Transparent by default, one-cell tiled divider geometry, rounded pane cards with titles plus floating panes and overlays, deterministic pane accent colors, a semantic palette, and restrained Nerd Font icons with an ASCII fallback.
 - **Built for automation.** A searchable command palette and a stable JSON-RPC control plane drive the same live state as the UI: sessions, tabs, panes, shell selection, commands, capture, scrollback, search, selection, layouts, notifications, and state snapshots.
 
 ## Features
@@ -21,7 +21,7 @@ lugtty is a from-scratch terminal multiplexer. A small background server owns yo
 
 - Persistent sessions with multiple tabs and tiled panes.
 - Vertical/horizontal splits, directional focus, zoom, resize mode, and pane swapping.
-- One-cell divider geometry shared by rendering and PTY sizing; local boundary resizing adjusts only panes sharing the selected divider and supports reversible steps.
+- One-cell divider geometry shared by rendering and PTY sizing; local boundary resizing picks the adjacent facing boundary (or subtree) and supports reversible steps on shared boundaries.
 - A process that exits with code 0 closes its pane automatically (tab/session follow the manual lifecycle); failing exits remain visible with their exit status. Closing the last session detaches clients cleanly and shuts the server down; `main` is not recreated automatically.
 - Floating panes with z-order, pin, hide, modal, raise, unified toggle, keyboard movement, and mouse drag/resize.
 - Declarative KDL layouts with nested splits, per-pane cwd, shell, commands, and floats.
@@ -44,12 +44,12 @@ lugtty is a from-scratch terminal multiplexer. A small background server owns yo
 ### Visual design
 
 - **Transparent by default**: no forced canvas, card, or status-bar background unless you opt in.
-- Tiled panes share a one-cell divider grid with no nested card borders or extra padding; floating panes and overlays use rounded cards.
+- Tiled panes are rounded cards with a title row showing pane index, semantic icon, and pane name/OSC title (rename with `Leader .`); geometry keeps one-cell divider spacing between pane cards, and Resize mode highlights the active divider. Floating panes and overlays use the same rounded-card visual language.
 - Configurable semantic palette: canvas, foreground, secondary/muted, accent, selection, search and current search match, borders (active/inactive), success/warning/error/info, cards, overlays, menus, notifications, and status bar.
 - Dynamic pane accents: deterministic, stable per pane id, visually distinguishable for adjacent panes, derived from the configured accent or overridden with `theme { pane-color "#..." ... }`.
 - Configurable border styles: `rounded`, `square`, `heavy`, `ascii`, `none`.
 - Plain single-line status bar: `<MODE> | <GIT BRANCH> | <WORKING DIRECTORY> | <TABS> | <RUNNING PROCESSES> | <SESSION>`; the working directory shortens `$HOME` to `~` and truncates from the front while preserving trailing path components. The tab strip uses the flexible middle region, highlights the active tab, and redistributes widths for narrow terminals.
-- Restrained Nerd Font icons for semantic context (grid for tiled layouts, terminal for shells, etc.); `icons "ascii"` or `LUGTTY_ICONS=ascii` switches to ASCII tokens.
+- Restrained Nerd Font icons for semantic context (grid for tiled cards, float marker for floating panes, selection arrow, notification warning/error/success/info); `icons "ascii"` or `LUGTTY_ICONS=ascii` switches to ASCII tokens. Status bar stays plain text.
 
 ### Async context and notifications
 
@@ -118,32 +118,39 @@ CLI output is human-readable by default. Errors are written to stderr with non-z
 
 `Alt+Space` enters Leader mode. From there:
 
+Default bindings mirror the leader-driven Zellij configuration (no default Alt/Ctrl chords are taken from applications; optional direct `bind` entries remain available):
+
 | Key | Action |
 |---|---|
-| `\|` / `-` | Split columns / rows |
+| `v` / `s` | Split columns (right) / rows (down) |
 | `h` `j` `k` `l` or arrows | Focus pane in direction |
-| `Tab` / `Shift+Tab` | Next / previous pane |
+| `Tab` / `;` | Last/previous pane / next pane |
 | `z` | Zoom pane |
-| `f` | Toggle active pane tiled ↔ floating (repeating returns the previous split) |
+| `x` / `w` | Close pane / close tab |
+| `f` or `e` | Toggle active pane tiled ↔ floating (repeating returns the previous split) |
+| `i` / `u` | Pin floating pane / toggle mouse mode |
 | `r` / `m` | Persistent Resize / Move mode |
-| `[` / `/` | Scroll mode / Search mode |
-| `n` / `,` | New tab / rename tab |
-| `t` | Rename pane |
-| `s` | Session Manager |
-| `N` | Notification history |
-| `x` / `X` | Close pane / close tab |
-| `:` / `?` | Command prompt / command palette |
-| `d` / `L` | Detach / lock keyboard pass-through |
-| `Esc` | Leave Leader mode |
+| `.` / `,` | Rename pane / rename tab |
+| `t` / `n` / `p` | New tab / next tab / previous tab |
+| `[` / `]` | Move tab left / right |
+| `1`–`9` | Select tab |
+| `b` / `/` | Scroll mode / Search mode |
+| `d` / `o` | Detach / Session Manager |
+| `a` | Keybinding help |
+| `N` / `:` / `?` | Notification history / command prompt / command palette |
+| `Ctrl+q` | Quit current session |
+| `L` | Lock keyboard pass-through (Leader unlocks) |
+| `Esc` or `Enter` | Leave Leader mode |
+| `|` / `-` | Legacy split aliases (still accepted) |
 
-The configured Leader key works directly from Resize, Move, Scroll, Search, Notifications, Session Manager, Palette, and Prompt; no intermediate Escape is required. Persistent modes hand over the timeout lifecycle and remain active until `Esc`/`Enter` or another mode transition.
+The configured Leader key works directly from Resize, Move, Scroll, Search, Notifications, Session Manager, Palette, and Prompt; no intermediate Escape is required. Persistent modes hand over the timeout lifecycle and remain active until `q`/`Esc`/`Enter` or another mode transition.
 
 Persistent modes:
 
-- **Resize mode:** arrows or `h/j/k/l` move the selected tiled boundary (`Left`/`Up` moves it left/up, `Right`/`Down` moves it right/down; the opposite key restores the previous geometry) or resize a floating pane; `Esc` exits.
-- **Move mode:** arrows or `h/j/k/l` move a floating pane or swap tiled panes; `Esc` exits.
-- **Scroll mode:** arrows/`j/k` scroll history, `PgUp`/`PgDn`, `g`/`G` top/bottom, `v` start keyboard selection, arrows extend, `y`/`Enter` copy, `/` search, `Esc` exits.
-- **Search mode:** type for incremental search; `Enter`/`Ctrl-N`/Down next match; `Ctrl-P`/Up/`Shift+Tab` previous; `Backspace` edit; `Ctrl-U` clear; `Esc` exits.
+- **Resize mode:** arrows or `h/j/k/l` grow the active pane on that side using the adjacent facing boundary (if the pane is at the viewport edge, the resize inverts on the nearest boundary, matching Zellij); `=` expands all touching borders and `-` shrinks them. Floating panes grow the named edge, or invert at a viewport edge. `q`/`Esc`/`Enter` exits. Mouse divider dragging uses the same geometry model.
+- **Move mode:** arrows or `h/j/k/l` move a floating pane or swap tiled panes with their neighbour in that direction; `n`/`Tab` and `p` rotate the active tiled pane to the next/previous layout slot. `q`/`Esc`/`Enter` exits.
+- **Scroll mode:** arrows/`j/k` scroll history, `d`/`u` half page, `PgUp`/`PgDn` or `Ctrl-B`/`Ctrl-F` page, `g`/`G`/`Home`/`End` top/bottom, `v` start keyboard selection, arrows extend, `y`/`Enter` copy, `/` search, `q`/`Esc` exits.
+- **Search mode:** type for incremental search; `Enter`/`Ctrl-N`/Down next match; `Ctrl-P`/Up/`Shift+Tab` previous; `Backspace` edit; `Ctrl-U` clear; `Esc` (or `q` with an empty query) exits.
 
 Mouse:
 
@@ -158,7 +165,7 @@ Open the palette with `?` (or `Space`) in Leader mode. It is generated from the 
 
 ## Session Manager
 
-Open with `s` in Leader mode, through the command palette, or by clicking the status bar's mode or session segment. The Session Manager lists:
+Open with `o` in Leader mode, through the command palette, or by clicking the status bar's mode or session segment. The Session Manager lists:
 
 - **Sessions** — switch, rename, close, or create a new session.
 - **Tabs** — switch, rename, close, or create a new tab.
@@ -170,10 +177,10 @@ New-session validation and duplicate-name errors appear inline in the Session Ma
 
 ## Floating panes
 
-- `Leader + f` (`pane.toggle-float`) toggles the active pane: tiled → floating card, repeating returns it to its previous split side and ratio.
+- `Leader + f` (`pane.toggle-float`) toggles the active pane: tiled → floating card, repeating returns it to its previous split side and ratio. `e` is an alias for Zellij's embed/floating toggle.
 - The lower-level `pane.float` / `lugtty float` floats a pane in place (idempotent if already floating); `pane.tile` / `lugtty tile` returns it to tiled layout.
-- `Leader + m` enters persistent Move mode; `Leader + r` enters persistent Resize mode (move the pointer-starting boundary with arrows/`h/j/k/l`).
-- Pin (`p`) prevents movement/resizing; hide (`v`) hides; modal (`O`) captures focus; raise (`o`) brings a float to front.
+- `Leader + m` enters persistent Move mode; `Leader + r` enters persistent Resize mode (`h/j/k/l` resize the facing boundary, `=`/`-` grow/shrink all sides).
+- Pin (`i`) prevents movement/resizing; hide, modal, and raise are available from the palette.
 - Geometry is clamped to the terminal on every resize, with a minimum card size and a degenerate-safe fallback for tiny terminals, so a float cannot disappear off-screen.
 - Moving a pane between tiled and floating never replaces its PTY or clears its terminal screen.
 
@@ -288,7 +295,8 @@ layout "dev" {
 
 ## Session and pane lifecycle
 
-- Creating a duplicate session, or a session with an invalid name (empty, whitespace, `/`, control characters, or over 64 characters), returns a readable error and does not mutate state.
+- Creating a duplicate session, or a session with an invalid name (empty, whitespace, `/`, control characters, or over 64 characters), returns a readable error and does not mutate state. This applies equally to CLI `new`, `attach-or-create`, Session Manager prompts, and JSON-RPC calls, including attempts from inside the running session.
+- A per-runtime singleton lock (`lugtty.lock`) protects server ownership. Starting a second server exits quietly instead of unlinking or taking over a live server's socket, so concurrent CLI/server startup cannot create orphaned servers or duplicate sessions across servers.
 - `attach-or-create` is resolved atomically on the server: existing sessions are reused; missing sessions are created once; concurrent requests cannot create duplicates.
 - A process that exits with code 0 automatically closes its pane using the same model lifecycle as manual close: siblings survive, the last pane closes its tab, and the last tab closes its session. Non-zero or signaled exits stay open with their exit status for inspection; completion notifications are preserved.
 - When a session closes and other sessions exist, attached clients migrate safely to another session. When the last session closes, clients are detached cleanly (terminal state restored), no `main` session is recreated, and the server releases its PTYs/socket/resources and shuts down after a short grace window that lets a concurrent deliberate new-session/attach-or-create request win.
@@ -312,30 +320,30 @@ Not yet implemented:
 
 ## Performance
 
-Measured with [`scripts/bench.py`](scripts/bench.py) on the same machine under isolated runtime/config dirs: 12-core AMD Ryzen 5 5600G, Linux 7.4.0-6-cachyos, 160×48 benchmark clients, `/bin/sh`, 10,000 scrollback/history lines for all three, 5-run medians for startup and 3-run medians for attach, single-run scenario memory with 0.8 s settle. Blood 0.0.20, tmux 3.8a, zellij 0.46.2, Kitty shell environment. This is a reproducible sanity benchmark, not a controlled publication-grade benchmark; Zellij is driven through a headless background session plus one pump-controlled PTY client for action-heavy tests.
+Measured with [`scripts/bench.py`](scripts/bench.py) on the same machine under isolated runtime/config dirs: 12-core AMD Ryzen 5 5600G, Linux 7.4.0-6-cachyos, 160×48 benchmark clients, `/bin/sh`, 10,000 scrollback/history lines for all three, 5-run medians for startup and 3-run medians for attach, single-run scenario memory with 0.8 s settle. Blood 0.0.20 (`#46d1449e`), tmux 3.8a, zellij 0.46.2, Kitty 0.51.1, `/bin/sh` panes. This is a reproducible sanity benchmark, not a controlled publication-grade benchmark; Zellij is driven through a headless background session plus one pump-controlled PTY client for action-heavy tests.
 
-| Workload / metric | lugtty | tmux 3.8a | zellij 0.46.2 |
-|---|---:|---:|---:|
-| Cold start (median, ms) | **11.4** | 15.7 | 63.8 |
-| Attach → alt-screen (median, ms) | **0.82** | 3.29 | 51.39 |
-| Idle CPU (1×1, over 2 s) | **0.0%** | 0.0% | 0.5% |
-| Idle RSS / PSS (1×1, KiB) | 4,484 / 2,764 | 4,448 / 2,792 | 44,416 / 23,933 |
-| Tab create (median, ms) | **0.66** | 3.04 | 12.17 |
-| Pane split (median, ms) | **0.96** | 2.98 | 11.21 |
-| Resize step (median, ms) | **0.33** | 1.76 | 9.19 |
-| Input/command round-trip (median, ms) | **0.40** | 4.71 | 12.23 |
-| 1×1 RSS / PSS (KiB) | 4,472 / 2,752 | 4,468 / 2,812 | 49,208 / 27,530 |
-| 1×2 RSS / PSS (KiB) | 5,340 / 3,604 | 4,480 / 2,824 | 49,752 / 28,151 |
-| 2×4 RSS / PSS (KiB) | 8,104 / 6,363 | 4,580 / 2,863 | 51,024 / 29,536 |
-| 4×4 RSS / PSS (KiB) | 12,104 / 10,359 | 4,560 / 2,839 | 52,784 / 31,420 |
-| 4×8 RSS / PSS (KiB) | 20,624 / 18,876 | 4,612 / 2,951 | 53,104 / 31,315 |
-| 8-pane CPU+output mixed workload (ms) | 1000.7 | 97.8 | **67.8** |
-| 8-pane mixed workload multiplexer RSS / PSS (KiB) | 58,476 / 56,746 | 16,460 / 14,679 | 54,480 / 32,725 |
-| 32 MiB bounded child-memory workload (ms) | 40.9 | 28.5 | **26.3** |
+| Workload / metric | lugtty | tmux 3.8a | zellij 0.46.2 | Winner |
+|---|---:|---:|---:|---|
+| Cold start (median, ms) | **11.5** | 15.6 | 63.7 | lugtty |
+| Attach → alt-screen (median, ms) | **0.83** | 2.74 | 50.83 | lugtty |
+| Idle CPU (1×1, over 2 s) | **0.0%** | **0.0%** | **0.0%** | tie (below 0.5% resolution) |
+| Idle RSS / PSS (1×1, KiB) | 4,788 / 3,043 | **4,432 / 2,781** | 43,964 / 27,568 | tmux |
+| Tab create (median, ms) | **0.70** | 2.86 | 11.20 | lugtty |
+| Pane split (median, ms) | **0.90** | 2.90 | 11.30 | lugtty |
+| Resize step (median, ms) | **0.30** | 1.70 | 9.00 | lugtty |
+| Input/command round-trip (median, ms) | **0.20** | 4.30 | 11.60 | lugtty |
+| 1×1 RSS / PSS (KiB) | 4,732 / 2,983 | **4,460 / 2,809** | 48,884 / 30,627 | tmux |
+| 1×2 RSS / PSS (KiB) | 5,324 / 3,579 | **4,464 / 2,813** | 49,504 / 31,261 | tmux |
+| 2×4 RSS / PSS (KiB) | 8,240 / 6,493 | **4,568 / 2,854** | 50,176 / 32,015 | tmux |
+| 4×4 RSS / PSS (KiB) | 12,092 / 10,344 | **4,520 / 2,866** | 51,812 / 33,657 | tmux |
+| 4×8 RSS / PSS (KiB) | 20,836 / 19,086 | **4,620 / 2,963** | 56,168 / 38,078 | tmux |
+| 8-pane high-output workload (ms) | **41.2** | 79.9 | 216.9 | lugtty |
+| 8-pane workload RSS / PSS (KiB) | 42,940 / 41,209 | **12,672 / 10,896** | 60,004 / 41,914 | tmux |
+| 32 MiB bounded child-memory workload (ms) | 40.8 | **28.8** | 31.0 | tmux |
 
-All scenario RSS/PSS figures use 160×48 clients, `/bin/sh`, scrollback/history 10,000, and a 0.8 s settle after creating the tab/pane layout. Startup is a 5-run median; attach and action latencies are 3-run medians; scaling/heavy rows are single runs intended to expose behavior and bottlenecks, not confidence intervals. The 8-pane mixed workload runs 8 concurrent busy-loop + 20,000-line output commands across two 4-pane tabs (Zellij: eight concurrent blocking command panes in a background session); the memory workload allocates 32 MiB in a Python child and measures only the multiplexer process.
+All scenario RSS/PSS figures use 160×48 clients, `/bin/sh`, scrollback/history 10,000, and a 0.8 s settle after creating the tab/pane layout. Startup is a 5-run median; attach and action latencies are 3-run medians; scaling/heavy/memory rows are single runs intended to expose behavior and bottlenecks, not confidence intervals. The 8-pane high-output workload runs the same external `seq 1 30000; printf marker` command in one 4×2 layout for all three tools and waits until every pane's control API shows its marker; the memory workload runs the same 32 MiB Python child in an existing shell pane and waits for its marker to render. Completion polling uses each tool's own control plane (lugtty JSON-RPC, tmux CLI, Zellij CLI `write-chars`/`send-keys`/`dump-screen`), so control-plane overhead is included consistently and is not a pure VT microbenchmark. The earlier interactive-shell loop workload was removed after finding it measured interactive-shell loop overhead rather than multiplexer throughput.
 
-Interpretation: lugtty has the lowest startup, attach, CLI-action/control-plane latency, and idle CPU, while tmux uses the least memory as pane count grows. Zellij uses more idle memory because of its plugin runtime but wins the concurrent CPU/output workload; lugtty's current tiled-pane scrollback/VT processing and full-width scrollback cell storage are the main heavy-load bottlenecks. The geometry and rendering optimizations in this pass (local split relayout, PTY resize only on dimension change, divider-only painting, event-gated context probes) reduce unnecessary work but do not claim to beat tmux/Zellij on every workload.
+Interpretation: lugtty has the lowest startup, attach, action/control-plane latency, and 8-pane high-output completion time, with idle CPU indistinguishable from tmux at this resolution. tmux uses the least memory as pane count grows and shows the lowest single-run Python-child time; Zellij uses more idle memory because of its plugin runtime and has the slowest CLI action path. lugtty's main remaining cost is per-pane full-width scrollback storage (RSS rises with pane count); geometry and hot-path optimizations in this pass (local split relayout, one-cell divider spacing with pane cards, PTY resize only on dimension change, event-gated process/cwd/git probes, no status/cwd work for headless RPC servers) keep idle and action overhead low.
 
 ## Documentation
 

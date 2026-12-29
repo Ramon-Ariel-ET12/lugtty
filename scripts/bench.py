@@ -496,6 +496,8 @@ def main():
         "blood": run([os.path.expanduser("~/.blood/bin/blood"), "--version"]).stdout.strip(),
         "tmux": run(["tmux", "-V"]).stdout.strip(),
         "zellij": run(["zellij", "--version"]).stdout.strip(),
+        "kitty": run(["kitty", "--version"]).stdout.splitlines()[0].strip() if shutil.which("kitty") else "n/a",
+        "shell": SHELL,
     }
     results["env"] = env_info
 
@@ -635,8 +637,8 @@ def main():
     for i in range(3):
         marker = f"ZJ_LAT_{i}"
         t0 = time.perf_counter()
-        zellij_action("lat-zj", app.env, "--session", "bench", "action", "new-pane", "-d", "right",
-                      "--close-on-exit", "--blocking", "--", SHELL, "-c", f"printf 'Z''J_LAT_{i}\\n'")
+        p = zellij_action("lat-zj", app.env, "--session", "bench", "action", "new-pane", "-d", "right",
+                          "--close-on-exit", "--blocking", "--", SHELL, "-c", f"printf 'Z''J_LAT_{i}\\n'")
         input_times.append((time.perf_counter() - t0) * 1000)
     latency["zellij"] = {"tab_ms": statistics.median(tab_times), "split_ms": statistics.median(split_times),
                          "resize_ms": statistics.median(resize_times), "input_ms": statistics.median(input_times)}
@@ -662,63 +664,81 @@ def main():
         scaling[key] = row
     results["scaling"] = scaling
 
-    # Heavy mixed workload: 8 panes run CPU loop + 20k lines output together.
+    # High-output workload: 8 panes (one tab, 4x2 layout) each run the same
+    # external `seq 1 30000` command; completion is verified by waiting until
+    # every pane's control API shows its final marker. No interactive-shell
+    # loop is involved, so the measurement reflects multiplexer output/VT work
+    # identically across all three tools.
     heavy = {}
-    # lugtty: 2 tabs x 4 panes = 8 panes, all driven through the JSON-RPC API.
-    app, _, _, _ = create_lug_scenario(2, 4)
+    def workload_cmd(tag, i):
+        return f"seq 1 30000; printf 'HV''{tag}_{i}\\n'"
+
+    app, _, _, _ = create_lug_scenario(1, 8)
     panes = list(dict.fromkeys(app.pane_ids))[:8]
     markers = []
     t0 = time.perf_counter()
     for i, pid in enumerate(panes):
         mark = f"HVLUG_{i}"
         markers.append((pid, mark))
-        lug_rpc(app.base, "pane.run", {"pane": pid, "command": f"i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; seq 1 20000; printf 'HV''LUG_{i}\\n'"})
+        lug_rpc(app.base, "pane.run", {"pane": pid, "command": workload_cmd("LUG", i)})
     def lug_done():
         for pid, mark in markers:
             r = lug_rpc(app.base, "pane.capture", {"pane": pid, "scrollback": False})
             if mark not in r["text"]:
                 return False
         return True
-    wait_for(lug_done, timeout=30, step=0.01)
+    ok = wait_for(lug_done, timeout=30, step=0.01)
+    if not ok:
+        raise RuntimeError("lugtty heavy workload timed out")
     dt = (time.perf_counter() - t0) * 1000
     rss, pss = app.rss_pss()
     heavy["lugtty"] = {"mixed_8panes_ms": round(dt, 1), "rss_kb": rss, "pss_kb": pss}
     app.close()
-    # tmux: 2 tabs x 4 panes = 8 panes.
-    app, _, _, _ = tmux_scenario("heavy-tmx", 2, 4)
+
+    app, _, _, _ = tmux_scenario("heavy-tmx", 1, 8)
     panes = list(dict.fromkeys(app.pane_ids))[:8]
     markers = []
     t0 = time.perf_counter()
     for i, pid in enumerate(panes):
         mark = f"HVTMX_{i}"
         markers.append((pid, mark))
-        tmux("heavy-tmx", app.env, "send-keys", "-t", pid,
-             f"i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; seq 1 20000; printf 'HV''TMX_{i}\\n'", "Enter", check=True)
+        tmux("heavy-tmx", app.env, "send-keys", "-t", pid, workload_cmd("TMX", i), "Enter", check=True)
     def tmux_done():
         for pid, mark in markers:
             out = tmux("heavy-tmx", app.env, "capture-pane", "-p", "-t", pid).stdout
             if mark not in out:
                 return False
         return True
-    wait_for(tmux_done, timeout=30, step=0.01)
+    ok = wait_for(tmux_done, timeout=30, step=0.01)
+    if not ok:
+        raise RuntimeError("tmux heavy workload timed out")
     dt = (time.perf_counter() - t0) * 1000
     rss, pss = app.rss_pss()
     heavy["tmux"] = {"mixed_8panes_ms": round(dt, 1), "rss_kb": rss, "pss_kb": pss}
     app.close()
-    # Zellij: 8 concurrent blocking command panes in a background session.
-    app = start_zellij("heavy-zj", attach_client=True)
+
+    app, _, _, _ = zellij_scenario("heavy-zj", 1, 8)
+    zlist = zellij_action("heavy-zj", app.env, "--session", "bench", "action", "list-panes", "-j").stdout
+    zjson = json.loads(zlist)
+    zpanes = [str(p["id"]) for p in zjson if isinstance(p, dict) and not p.get("is_plugin", False)][:8]
+    if len(zpanes) < 8:
+        raise RuntimeError(f"zellij heavy setup only found {len(zpanes)} panes")
+    markers = []
     t0 = time.perf_counter()
-    procs = []
-    for i in range(8):
-        cmd = f"i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; seq 1 20000; printf 'HV''ZJ_{i}\\n'"
-        procs.append(subprocess.Popen(["zellij", "--session", "bench", "action", "new-pane",
-                                       "-d", "right", "--no-focus", "--close-on-exit", "--blocking", "--", SHELL, "-c", cmd],
-                                      env=app.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    for p in procs:
-        try:
-            p.wait(timeout=30)
-        except Exception:
-            p.kill()
+    for i, pid in enumerate(zpanes):
+        mark = f"HVZJ_{i}"
+        markers.append((pid, mark))
+        zellij_action("heavy-zj", app.env, "--session", "bench", "action", "write-chars", "-p", pid, workload_cmd("ZJ", i))
+        zellij_action("heavy-zj", app.env, "--session", "bench", "action", "send-keys", "-p", pid, "Enter")
+    def zj_done():
+        for pid, mark in markers:
+            out = zellij_action("heavy-zj", app.env, "--session", "bench", "action", "dump-screen", "-p", pid).stdout
+            if mark not in out:
+                return False
+        return True
+    ok = wait_for(zj_done, timeout=30, step=0.01)
+    if not ok:
+        raise RuntimeError("zellij heavy workload timed out")
     dt = (time.perf_counter() - t0) * 1000
     pid = app.pid or find_pid_environ(str(app.base / "sock"))
     app.pid = pid
@@ -726,36 +746,52 @@ def main():
     heavy["zellij"] = {"mixed_8panes_ms": round(dt, 1), "rss_kb": rss, "pss_kb": pss}
     app.close()
 
-    # Bounded memory child process workload (32 MiB Python allocation).
+    # Bounded memory child process workload (32 MiB Python allocation) in an
+    # existing shell pane for all three, waiting for the marker to render.
     mem = {}
-    for name in ("lugtty", "tmux", "zellij"):
-        if name == "lugtty":
-            app = start_lugtty("mem-lug")
-            t0 = time.perf_counter()
-            lug_rpc(app.base, "pane.run", {"pane": None, "command": "python3 -c 'b=bytearray(33554432); print(\"ME\"\"M_LUG\")'"})
-            wait_for(lambda: "MEM_LUG" in json.dumps(lug_rpc(app.base, "pane.capture", {"scrollback": True})), 15, 0.01)
-            dt = (time.perf_counter() - t0) * 1000
-            rss, pss = app.rss_pss()
-        elif name == "tmux":
-            app = start_tmux("mem-tmx")
-            t0 = time.perf_counter()
-            pid = tmux("mem-tmx", app.env, "display-message", "-p", "-t", "bench:0", "#{pane_id}", check=True).stdout.strip()
-            tmux("mem-tmx", app.env, "send-keys", "-t", pid,
-                 "python3 -c 'b=bytearray(33554432); print(\"ME\"\"M_TMX\")'", "Enter", check=True)
-            wait_for(lambda: "MEM_TMX" in tmux("mem-tmx", app.env, "capture-pane", "-p", "-t", pid).stdout, 15, 0.01)
-            dt = (time.perf_counter() - t0) * 1000
-            rss, pss = app.rss_pss()
-        else:
-            app = start_zellij("mem-zj", attach_client=True)
-            t0 = time.perf_counter()
-            zellij("mem-zj", app.env, "--session", "bench", "action", "new-pane", "-d", "right", "--close-on-exit", "--blocking", "--",
-                   SHELL, "-c", "python3 -c 'b=bytearray(33554432); print(\"MEG\"\"_ZJ\")'", check=True)
-            dt = (time.perf_counter() - t0) * 1000
-            pid = app.pid or find_pid_environ(str(app.base / "sock"))
-            app.pid = pid
-            rss, pss = (read_rss_pss(pid) if pid else (0, 0))
-        mem[name] = {"bounded_mem_ms": round(dt, 1), "rss_kb": rss, "pss_kb": pss}
-        app.close()
+    mem_cmd = "python3 -c 'b=bytearray(33554432); print(chr(77)+chr(69)+chr(77)+chr(95)+chr(79)+chr(75))'"
+    app = start_lugtty("mem-lug")
+    t0 = time.perf_counter()
+    lug_rpc(app.base, "pane.run", {"pane": None, "command": mem_cmd})
+    ok = wait_for(lambda: "MEM_OK" in lug_rpc(app.base, "pane.capture", {"scrollback": False})["text"], 15, 0.01)
+    if not ok:
+        raise RuntimeError("lugtty memory workload timed out")
+    dt = (time.perf_counter() - t0) * 1000
+    rss, pss = app.rss_pss()
+    mem["lugtty"] = {"bounded_mem_ms": round(dt, 1), "rss_kb": rss, "pss_kb": pss}
+    app.close()
+
+    app = start_tmux("mem-tmx")
+    t0 = time.perf_counter()
+    pid = tmux("mem-tmx", app.env, "display-message", "-p", "-t", "bench:0", "#{pane_id}", check=True).stdout.strip()
+    tmux("mem-tmx", app.env, "send-keys", "-t", pid, mem_cmd, "Enter", check=True)
+    ok = wait_for(lambda: "MEM_OK" in tmux("mem-tmx", app.env, "capture-pane", "-p", "-t", pid).stdout, 15, 0.01)
+    if not ok:
+        raise RuntimeError("tmux memory workload timed out")
+    dt = (time.perf_counter() - t0) * 1000
+    rss, pss = app.rss_pss()
+    mem["tmux"] = {"bounded_mem_ms": round(dt, 1), "rss_kb": rss, "pss_kb": pss}
+    app.close()
+
+    app = start_zellij("mem-zj", attach_client=True)
+    zlist = zellij_action("mem-zj", app.env, "--session", "bench", "action", "list-panes", "-j").stdout
+    zjson = json.loads(zlist)
+    zterm = [p for p in zjson if isinstance(p, dict) and not p.get("is_plugin", False)]
+    if not zterm:
+        raise RuntimeError("zellij memory setup found no terminal pane")
+    zpid = str(zterm[0]["id"])
+    t0 = time.perf_counter()
+    zellij_action("mem-zj", app.env, "--session", "bench", "action", "write-chars", "-p", zpid, mem_cmd)
+    zellij_action("mem-zj", app.env, "--session", "bench", "action", "send-keys", "-p", zpid, "Enter")
+    ok = wait_for(lambda: "MEM_OK" in zellij_action("mem-zj", app.env, "--session", "bench", "action", "dump-screen", "-p", zpid).stdout, 15, 0.01)
+    if not ok:
+        raise RuntimeError("zellij memory workload timed out")
+    dt = (time.perf_counter() - t0) * 1000
+    pid = app.pid or find_pid_environ(str(app.base / "sock"))
+    app.pid = pid
+    rss, pss = (read_rss_pss(pid) if pid else (0, 0))
+    mem["zellij"] = {"bounded_mem_ms": round(dt, 1), "rss_kb": rss, "pss_kb": pss}
+    app.close()
     results["heavy"] = heavy
     results["memory_workload"] = mem
 

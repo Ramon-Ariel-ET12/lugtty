@@ -160,3 +160,41 @@ test "closing the last tab triggers shutdown; creation inside the grace window k
         assert rt.model.sessions.len() == 1u64
     }
 }
+
+test "recreating an existing session from inside that session is rejected without corrupting it" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\nnotify {\n    internal false\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let created = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        assert created.contains("\"session\":1")
+        pump_for(mut rt, 3)
+        let ci = lugtty.runtime.runtime_add_loopback_client(mut rt, 1u64, 100u64, 30u64)
+        assert rt.conns.len() == 1u64
+        // Leader -> Session Manager -> New session prompt, then attempt to
+        // create the same name 'dev' from inside the running session. Ctrl-U
+        // clears the suggested unique name before typing 'dev'.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8, 111u8])
+        assert rt.conns[ci].ui == .Manager
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [110u8])
+        assert rt.conns[ci].ui == .Prompt
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [21u8, 100u8, 101u8, 118u8, 13u8])
+        assert rt.conns[ci].ui == .Manager
+        assert rt.conns[ci].manager_error.contains("already exists")
+        assert rt.model.sessions.len() == 1u64
+        assert rt.model.sessions[0u64].name == "dev"
+        assert rt.model.windows.len() == 1u64
+        assert rt.model.windows[0u64].pane_count() == 1u64
+        assert rt.conns.len() == 1u64
+        assert rt.conns[ci].session_id == 1u64
+        assert rt.panes.len() == 1u64
+        assert rt.panes[0u64].alive
+        // The session remains usable: Esc closes the manager and input still
+        // routes to the live pane.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [113u8])
+        assert rt.conns[ci].ui == .Normal
+        assert rt.panes[0u64].alive
+        assert rt.conns[ci].manager_error.len() == 0u64
+    }
+}
