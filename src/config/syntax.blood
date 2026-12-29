@@ -1,0 +1,391 @@
+namespace lugtty.syntax
+
+// A deliberately small, line-oriented KDL subset used by lugtty config and
+// layout files. One node per line; nested blocks open with `{` at end of line
+// and close with `}` on their own line. Comments start with `//`.
+
+@derive(Eq)
+pub struct Error {
+    pub line: u64,
+    pub message: str,
+}
+
+@derive(Eq)
+pub enum Value {
+    Str(str),
+    Int(u64),
+    Bool(bool),
+}
+
+pub struct Prop {
+    pub key: str,
+    pub value: Value,
+}
+
+pub struct Node {
+    pub name: str,
+    pub line: u64,
+    pub args: Vec<Value>,
+    pub props: Vec<Prop>,
+    pub children: Vec<Node>,
+}
+
+priv fn fail_at(line: u64, message: str) -> Error {
+    Error { line, message: message.clone() }
+}
+
+priv fn is_digits(s: str) -> bool {
+    if s.len() == 0 {
+        false
+    } else {
+        let ok = true
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b < 48 || b > 57 {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+enum Token {
+    Word(str),
+    Text(str),
+    Int(u64),
+    Bool(bool),
+    Eq,
+    LBrace,
+    RBrace,
+}
+
+priv fn parse_quoted(line: str, line_no: u64, start: u64) -> (Token, u64) fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    let i = start + 1
+    let closed = false
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34 {
+            closed = true
+            i += 1
+            break
+        }
+        if b == 92 {
+            i += 1
+            if i >= line.len() {
+                fail fail_at(line_no, "unterminated escape in string")
+            }
+            let esc = line.byte(i)
+            match esc {
+                110 => buf.push_byte(10)
+                114 => buf.push_byte(13)
+                116 => buf.push_byte(9)
+                34 => buf.push_byte(34)
+                92 => buf.push_byte(92)
+                _ => fail fail_at(line_no, "unsupported string escape"),
+            }
+            i += 1
+        } else {
+            buf.push_byte(b)
+            i += 1
+        }
+    }
+    if !closed {
+        fail fail_at(line_no, "unterminated string")
+    }
+    let text = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail fail_at(line_no, "string is not valid UTF-8"),
+    }
+    (Token.Text(text), i)
+}
+
+priv fn tokenize(line: str, line_no: u64) -> Vec<Token> fails { Error } {
+    let out = Vec.new<Token>()
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 32 || b == 9 || b == 13 {
+            i += 1
+            continue
+        }
+        if b == 123 {
+            out.push(Token.LBrace)
+            i += 1
+            continue
+        }
+        if b == 125 {
+            out.push(Token.RBrace)
+            i += 1
+            continue
+        }
+        if b == 61 {
+            out.push(Token.Eq)
+            i += 1
+            continue
+        }
+        if b == 34 {
+            let (tok, next) = parse_quoted(line, line_no, i)?
+            out.push(move tok)
+            i = next
+            continue
+        }
+        let start = i
+        while i < line.len() {
+            let c = line.byte(i)
+            if c == 32 || c == 9 || c == 13 || c == 123 || c == 125 || c == 61 || c == 34 {
+                break
+            }
+            i += 1
+        }
+        let word = line[start..i].clone()
+        if is_digits(word) {
+            out.push(Token.Int(std.num.parse_u64(word) ?? 0))
+        } else if word == "true" {
+            out.push(Token.Bool(true))
+        } else if word == "false" {
+            out.push(Token.Bool(false))
+        } else {
+            out.push(Token.Word(word))
+        }
+    }
+    out
+}
+
+priv fn strip_comment(line: str) -> str {
+    let in_quote = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34 {
+            in_quote = !in_quote
+        } else if !in_quote && b == 47 && i + 1 < line.len() && line.byte(i + 1) == 47 {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn value_of(tok: Token, line: u64) -> Value fails { Error } {
+    match tok {
+        Token.Text(s) => Value.Str(s.clone()),
+        Token.Word(s) => Value.Str(s.clone()),
+        Token.Int(n) => Value.Int(n),
+        Token.Bool(b) => Value.Bool(b),
+        _ => fail fail_at(line, "expected a value"),
+    }
+}
+
+priv fn parse_header(tokens: Vec<Token>, line: u64) -> Node fails { Error } {
+    if tokens.len() == 0 {
+        fail fail_at(line, "empty node")
+    }
+    let first = match tokens.get_cloned(0) {
+        .Some(t) => t,
+        .None => fail fail_at(line, "empty node"),
+    }
+    let name = match first {
+        Token.Word(s) => s.clone(),
+        _ => fail fail_at(line, "node name must be a word"),
+    }
+    let args = Vec.new<Value>()
+    let props = Vec.new<Prop>()
+    let i: u64 = 1
+    while i < tokens.len() {
+        let tok = match tokens.get_cloned(i) {
+            .Some(t) => t,
+            .None => break,
+        }
+        match tok {
+            Token.Word(key) => {
+                let is_eq = match tokens.get_cloned(i + 1) {
+                    .Some(Token.Eq) => true,
+                    _ => false,
+                }
+                if is_eq {
+                    let raw = match tokens.get_cloned(i + 2) {
+                        .Some(t) => t,
+                        .None => fail fail_at(line, "expected value after '='"),
+                    }
+                    let val = value_of(raw, line)?
+                    props.push(Prop { key: key.clone(), value: val })
+                    i += 3
+                } else {
+                    args.push(value_of(tok, line)?)
+                    i += 1
+                }
+            }
+            Token.Eq => fail fail_at(line, "unexpected '='"),
+            Token.LBrace | Token.RBrace => fail fail_at(line, "unexpected brace"),
+            _ => {
+                args.push(value_of(tok, line)?)
+                i += 1
+            }
+        }
+    }
+    Node { name, line, args, props, children: Vec.new<Node>() }
+}
+
+struct Open {
+    node: Node,
+    line: u64,
+}
+
+priv fn pop_open(mut stack: Vec<Open>, line: u64) -> Open fails { Error } {
+    let open = try {
+        stack.pop()?
+    } catch {
+        NotFound { .. } => fail fail_at(line, "unexpected '}'"),
+    }
+    open
+}
+
+priv fn append_node(mut roots: Vec<Node>, mut stack: Vec<Open>, move node: Node, line: u64) fails { Error } {
+    if stack.len() == 0 {
+        roots.push(move node)
+    } else {
+        let parent = pop_open(mut stack, line)?
+        let pnode = parent.node
+        pnode.children.push(move node)
+        stack.push(Open { node: pnode, line: parent.line })
+    }
+}
+
+pub fn parse(text: str) -> Vec<Node> fails { Error } {
+    let roots = Vec.new<Node>()
+    let stack = Vec.new<Open>()
+    let lines = text.lines()
+    let line_no: u64 = 0
+    for raw_line in lines {
+        line_no += 1
+        let cleaned = strip_comment(raw_line)
+        let trimmed = cleaned.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let tokens = tokenize(trimmed, line_no)?
+        if tokens.len() == 0 {
+            continue
+        }
+        let first = match tokens.get_cloned(0) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        if first is .RBrace {
+            if tokens.len() != 1 {
+                fail fail_at(line_no, "trailing tokens after '}'")
+            }
+            let open = pop_open(mut stack, line_no)?
+            append_node(mut roots, mut stack, move open.node, line_no)?
+            continue
+        }
+        let last_index = tokens.len() - 1
+        let last = match tokens.get_cloned(last_index) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let opens_block = last is .LBrace
+        let header_tokens = Vec.new<Token>()
+        let limit = if opens_block { last_index } else { tokens.len() }
+        let j: u64 = 0
+        while j < limit {
+            match tokens.get_cloned(j) {
+                .Some(t) => header_tokens.push(t),
+                .None => break,
+            }
+            j += 1
+        }
+        let node = parse_header(header_tokens, line_no)?
+        if opens_block {
+            stack.push(Open { node, line: line_no })
+        } else {
+            append_node(mut roots, mut stack, move node, line_no)?
+        }
+    }
+    if stack.len() != 0 {
+        let open = pop_open(mut stack, line_no)?
+        fail fail_at(open.line, "unclosed block")
+    }
+    roots
+}
+
+pub fn Node.arg(n: Node, index: u64) -> Option<Value> {
+    n.args.get_cloned(index)
+}
+
+pub fn Node.arg_str(n: Node, index: u64) -> Option<str> {
+    let v = match n.args.get_cloned(index) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match v {
+        Value.Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Node.arg_u64(n: Node, index: u64) -> Option<u64> {
+    let v = match n.args.get_cloned(index) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match v {
+        Value.Int(value) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn Node.arg_bool(n: Node, index: u64) -> Option<bool> {
+    let v = match n.args.get_cloned(index) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match v {
+        Value.Bool(value) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn Node.prop(n: Node, key: str) -> Option<Value> {
+    for p in n.props {
+        if p.key == key {
+            return .Some(p.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Node.prop_str(n: Node, key: str) -> Option<str> {
+    let v = match n.prop(key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match v {
+        Value.Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Node.prop_u64(n: Node, key: str) -> Option<u64> {
+    let v = match n.prop(key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match v {
+        Value.Int(value) => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn Node.prop_bool(n: Node, key: str) -> Option<bool> {
+    let v = match n.prop(key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match v {
+        Value.Bool(b) => .Some(b),
+        _ => .None,
+    }
+}

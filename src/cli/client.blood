@@ -1,0 +1,419 @@
+namespace lugtty.client
+
+// Thin terminal client and CLI-side RPC transport. The server owns terminal
+// state, pane PTYs and rendering; the client only handles raw tty I/O and
+// forwards input/resize frames.
+
+priv fn close_raw(raw: i32) needs { std.os.Libc } {
+    if raw < 0 {
+        return
+    }
+    let f = std.os.from_raw(raw)
+    try {
+        std.os.close(move f)?
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+}
+
+pub fn connect_raw() -> Option<i32> needs { std.sys.Env, std.os.Libc, std.sys.Unix } {
+    let path = lugtty.paths.socket_path()
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        .Some(std.os.into_raw(move fd))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn ensure_server() -> Option<i32> needs { std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    if connect_raw() is .Some(fd) {
+        return .Some(fd)
+    }
+    lugtty.paths.ensure_runtime_dir()
+    let exe = lugtty.paths.self_exe()
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "setsid \"$0\" __server </dev/null >/dev/null 2>&1 &")
+    std.sys.arg(mut cmd, exe)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => (),
+        std.sys.Nonzero { .. } => (),
+    }
+    let deadline = std.perf.now_ns() + 3_000_000_000u64
+    while std.perf.now_ns() < deadline {
+        if connect_raw() is .Some(fd) {
+            return .Some(fd)
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+priv fn send_raw(raw: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    if raw < 0 {
+        return false
+    }
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.os.send_all(f, bytes)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn send_line(raw: i32, line: str) -> bool needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_byte(10u8)
+    send_raw(raw, out.view_of())
+}
+
+priv fn recv_sock(raw: i32, mut buf: [u8]) -> i64 needs { std.os.Libc } {
+    if raw < 0 {
+        return -2i64
+    }
+    let f = std.os.from_raw(raw)
+    let res: i64 = try {
+        let n = std.os.recv(f, mut buf)?
+        n.to_i64()
+    } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN { -1i64 } else { -2i64 },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn read_socket_line(raw: i32) -> Option<str> needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    let buf: [u8; 4096] = [0u8; 4096]
+    let looping = true
+    while looping && out.len() < 1_048_576u64 {
+        let n = recv_sock(raw, mut buf)
+        if n <= 0 {
+            return .None
+        }
+        out.push_bytes(buf[0..n.to_u64()])
+        for i in 0..out.len() {
+            if out.byte(i) == 10u8 {
+                let line = std.bytes.Bytes.new()
+                for j in 0..i {
+                    let b = out.byte(j)
+                    if b != 13u8 {
+                        line.push_byte(b)
+                    }
+                }
+                return .Some(line.to_str() ?? "")
+            }
+        }
+        looping = true
+    }
+    .None
+}
+
+pub fn rpc_call(line: str) -> Option<str> needs { std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let raw = match ensure_server() {
+        .Some(fd) => fd,
+        .None => return .None,
+    }
+    if !send_line(raw, line) {
+        close_raw(raw)
+        return .None
+    }
+    let resp = read_socket_line(raw)
+    close_raw(raw)
+    resp
+}
+
+/// Sends a request only when a server is already listening (never starts one).
+pub fn rpc_call_connect_only(line: str) -> Option<str> needs { std.sys.Env, std.os.Libc, std.sys.Unix } {
+    let raw = match connect_raw() {
+        .Some(fd) => fd,
+        .None => return .None,
+    }
+    if !send_line(raw, line) {
+        close_raw(raw)
+        return .None
+    }
+    let resp = read_socket_line(raw)
+    close_raw(raw)
+    resp
+}
+
+priv fn write_stdout(bytes: [u8]) needs { std.os.Libc } {
+    try {
+        std.os.write_raw_all(1, bytes)?
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+}
+
+priv fn write_stderr(text: str) needs { std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    try {
+        std.os.write_raw_all(2, b.view_of())?
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+}
+
+priv fn has_tty() -> bool needs { std.os.Libc, std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    let ok = try {
+        let _ = std.sys.Tty.winsize(f)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn terminal_size() -> (u64, u64) needs { std.os.Libc, std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    let ws_opt: Option<std.sys.Winsize> = try {
+        .Some(std.sys.Tty.winsize(f)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move f)
+    match ws_opt {
+        .Some(ws) => {
+            let c = ws.cols.to_u64()
+            let r = ws.rows.to_u64()
+            if c < 10 || r < 3 { (80u64, 24u64) } else { (c, r) }
+        },
+        .None => (80u64, 24u64),
+    }
+}
+
+priv fn enter_raw() -> Option<std.sys.TtyMode> needs { std.os.Libc, std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    let mode: Option<std.sys.TtyMode> = try {
+        .Some(std.sys.Tty.raw_mode(f)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move f)
+    mode
+}
+
+priv fn restore_raw(mode: std.sys.TtyMode) needs { std.os.Libc, std.sys.Tty } {
+    let f = std.os.from_raw(0)
+    try {
+        std.sys.Tty.restore(f, mode)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn poll_register(mut p: std.sys.Poller, raw: i32, token: u64) -> bool needs { std.sys.Poll, std.os.Libc } {
+    let f = std.os.from_raw(raw)
+    let ok = try {
+        std.sys.Poll.register_fd(mut p, f.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn send_frame(raw: i32, kind: lugtty.protocol.FrameKind, move payload: Vec<u8>) -> bool needs { std.os.Libc } {
+    let frame = lugtty.protocol.Frame {
+        header: lugtty.protocol.FrameHeader { channel: 0u64, kind, length: payload.len() },
+        payload,
+    }
+    let bytes = lugtty.protocol.encode_frame(move frame)
+    send_raw(raw, bytes.view_of())
+}
+
+pub fn attach_interactive(session_name: str) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Poll } {
+    attach_session(session_name, false)
+}
+
+/// Attaches to `session_name` when it exists, otherwise creates it atomically
+/// on the server before attaching. No session name attaches to the default
+/// session or creates `main` when none exist.
+pub fn attach_interactive_create(session_name: str) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Poll } {
+    attach_session(session_name, true)
+}
+
+priv fn attach_session(session_name: str, create_missing: bool) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Poll } {
+    if !has_tty() {
+        write_stderr("Error: Attach requires an interactive terminal.\n")
+        return 1u8
+    }
+    let raw = match ensure_server() {
+        .Some(fd) => fd,
+        .None => {
+            write_stderr("Error: Cannot start the lugtty server.\n")
+            return 1u8
+        }
+    }
+    let (cols, rows) = terminal_size()
+    let attach_cmd = if create_missing {
+        lugtty.protocol.Command.AttachOrCreate { session: session_name.clone(), name: "client", cols, rows, shell: "" }
+    } else {
+        lugtty.protocol.Command.Attach { session: session_name.clone(), name: "client", cols, rows }
+    }
+    let attach_req = lugtty.protocol.encode_request(1u64, move attach_cmd)
+    if !send_line(raw, attach_req) {
+        write_stderr("Error: Cannot talk to the lugtty server.\n")
+        close_raw(raw)
+        return 1u8
+    }
+    let resp = match read_socket_line(raw) {
+        .Some(s) => s,
+        .None => {
+            write_stderr("Error: The lugtty server closed the connection during attach.\n")
+            close_raw(raw)
+            return 1u8
+        }
+    }
+    if resp.contains("\"error\"") {
+        let msg = lugtty.cli.response_error(resp) ?? "attach failed"
+        write_stderr("Error: ${lugtty.cli.human_error_message(msg)}\n")
+        close_raw(raw)
+        return 1u8
+    }
+    let label = if session_name.len() > 0 { session_name.clone() } else { "default" }
+    let greeting = "Attaching to session '${label}'...\n"
+    try {
+        std.os.write_raw_all(1, greeting)?
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+    let mouse_enabled = resp.contains("\"mouse\":true")
+    let mode = match enter_raw() {
+        .Some(m) => m,
+        .None => {
+            write_stderr("Error: Attach requires an interactive terminal.\n")
+            close_raw(raw)
+            return 1u8
+        }
+    }
+    defer {
+        if mouse_enabled {
+            write_stdout("\u{1b}[?1006l\u{1b}[?1002l\u{1b}[?1000l")
+        }
+        write_stdout("\u{1b}[0m\u{1b}[?25h\u{1b}[?7h\u{1b}[?1049l")
+        restore_raw(mode)
+        close_raw(raw)
+    }
+    if mouse_enabled {
+        write_stdout("\u{1b}[?1049h\u{1b}[?7l\u{1b}[?25l\u{1b}[2J\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1006h")
+    } else {
+        write_stdout("\u{1b}[?1049h\u{1b}[?7l\u{1b}[?25l\u{1b}[2J")
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr("Error: Cannot create poller.\n")
+            return 1u8
+        }
+    }
+    defer {
+        try {
+            std.sys.Poll.close(mut poller)?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+    if !poll_register(mut poller, 0, 1u64) || !poll_register(mut poller, raw, 2u64) {
+        write_stderr("Error: Cannot poll terminal.\n")
+        return 1u8
+    }
+    let last_cols = cols
+    let last_rows = rows
+    let inbuf = std.bytes.Bytes.new()
+    let detached = false
+    while !detached {
+        let events = Vec.new<std.sys.PollEvent>()
+        try {
+            let _ = std.sys.Poll.wait(mut poller, mut events, Option.Some(100_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        for ei in 0..events.len() {
+            let ev = events[ei]
+            if ev.token.raw == 1u64 && ev.readable {
+                let buf: [u8; 4096] = [0u8; 4096]
+                let f = std.os.from_raw(0)
+                let n: i64 = try {
+                    std.os.read(f, mut buf)?.to_i64()
+                } catch {
+                    std.os.Errno { .. } => -1i64,
+                }
+                let _ = std.os.into_raw(move f)
+                if n == 0 {
+                    detached = true
+                    break
+                }
+                if n > 0 {
+                    let payload = Vec.new<u8>()
+                    for i in 0..n.to_u64() {
+                        payload.push(buf[i])
+                    }
+                    if !send_frame(raw, .Data, move payload) {
+                        detached = true
+                        break
+                    }
+                }
+            } else if ev.token.raw == 2u64 && ev.readable {
+                let buf: [u8; 8192] = [0u8; 8192]
+                let n = recv_sock(raw, mut buf)
+                if n <= 0 {
+                    detached = true
+                    break
+                }
+                inbuf.push_bytes(buf[0..n.to_u64()])
+                let looping = true
+                while looping && inbuf.len() >= lugtty.protocol.FRAME_HEADER_LEN {
+                    let hdr = try {
+                        lugtty.protocol.decode_header(inbuf.view_range(0u64, lugtty.protocol.FRAME_HEADER_LEN))?
+                    } catch {
+                        err => {
+                            let _ = err.message()
+                            detached = true
+                            break
+                        }
+                    }
+                    let total = lugtty.protocol.FRAME_HEADER_LEN + hdr.length
+                    if inbuf.len() < total {
+                        break
+                    }
+                    if hdr.kind == .Close {
+                        detached = true
+                        break
+                    }
+                    if hdr.kind == .Data {
+                        let payload = inbuf.view_range(lugtty.protocol.FRAME_HEADER_LEN, total)
+                        write_stdout(payload)
+                    }
+                    inbuf.consume(total)
+                }
+            }
+        }
+        let (nc, nr) = terminal_size()
+        if nc != last_cols || nr != last_rows {
+            let payload = lugtty.protocol.encode_resize(nc, nr)
+            let _ = send_frame(raw, .Resize, move payload)
+            last_cols = nc
+            last_rows = nr
+        }
+    }
+    // Tell the server we are leaving if it did not initiate.
+    if !detached {
+        let _ = send_frame(raw, .Close, move Vec.new<u8>())
+    }
+    0u8
+}

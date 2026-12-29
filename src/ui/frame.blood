@@ -1,0 +1,580 @@
+namespace lugtty.frame
+
+// Cell frame buffer, semantic theme, drawing primitives and row-diff ANSI
+// output. The server composes one Frame per attached client and sends only
+// changed rows.
+
+@derive(Copy, Eq)
+pub enum BorderStyle {
+    Rounded,
+    Square,
+    Heavy,
+    Ascii,
+    None,
+}
+
+@derive(Copy)
+pub struct Theme {
+    pub fg: vt.PackedColor,
+    pub secondary: vt.PackedColor,
+    pub bg: vt.PackedColor,
+    pub surface: vt.PackedColor,
+    pub muted: vt.PackedColor,
+    pub accent: vt.PackedColor,
+    pub accent_fg: vt.PackedColor,
+    pub selection_bg: vt.PackedColor,
+    pub selection_fg: vt.PackedColor,
+    pub border: vt.PackedColor,
+    pub border_active: vt.PackedColor,
+    pub success: vt.PackedColor,
+    pub warning: vt.PackedColor,
+    pub error: vt.PackedColor,
+    pub info: vt.PackedColor,
+    pub shadow: vt.PackedColor,
+    pub card_bg: vt.PackedColor,
+    pub overlay_bg: vt.PackedColor,
+    pub menu_bg: vt.PackedColor,
+    pub notification_bg: vt.PackedColor,
+    pub search_bg: vt.PackedColor,
+    pub search_fg: vt.PackedColor,
+    pub search_current_bg: vt.PackedColor,
+    pub search_current_fg: vt.PackedColor,
+    pub status_bg: vt.PackedColor,
+    pub status_fg: vt.PackedColor,
+    pub status_accent: vt.PackedColor,
+    pub border_style: BorderStyle,
+}
+
+priv fn c(r: u8, g: u8, b: u8) -> vt.PackedColor {
+    vt.PackedColor.rgb(r, g, b)
+}
+
+pub fn theme_for(name: str) -> Theme {
+    if name == "lug-light" {
+        Theme {
+            fg: c(31u8, 35u8, 40u8),
+            secondary: c(70u8, 79u8, 88u8),
+            bg: c(246u8, 248u8, 250u8),
+            surface: c(230u8, 233u8, 237u8),
+            muted: c(110u8, 119u8, 129u8),
+            accent: c(9u8, 105u8, 218u8),
+            accent_fg: c(255u8, 255u8, 255u8),
+            selection_bg: c(9u8, 105u8, 218u8),
+            selection_fg: c(255u8, 255u8, 255u8),
+            border: c(208u8, 215u8, 222u8),
+            border_active: c(9u8, 105u8, 218u8),
+            success: c(26u8, 127u8, 55u8),
+            warning: c(154u8, 103u8, 0u8),
+            error: c(207u8, 34u8, 46u8),
+            info: c(9u8, 105u8, 218u8),
+            shadow: c(208u8, 215u8, 222u8),
+            card_bg: c(230u8, 233u8, 237u8),
+            overlay_bg: c(230u8, 233u8, 237u8),
+            menu_bg: c(230u8, 233u8, 237u8),
+            notification_bg: c(230u8, 233u8, 237u8),
+            search_bg: c(255u8, 224u8, 130u8),
+            search_fg: c(31u8, 35u8, 40u8),
+            search_current_bg: c(255u8, 170u8, 0u8),
+            search_current_fg: c(31u8, 35u8, 40u8),
+            status_bg: c(230u8, 233u8, 237u8),
+            status_fg: c(31u8, 35u8, 40u8),
+            status_accent: c(9u8, 105u8, 218u8),
+            border_style: .Rounded,
+        }
+    } else {
+        Theme {
+            fg: c(219u8, 228u8, 238u8),
+            secondary: c(166u8, 181u8, 198u8),
+            bg: c(15u8, 20u8, 25u8),
+            surface: c(23u8, 31u8, 39u8),
+            muted: c(125u8, 141u8, 160u8),
+            accent: c(95u8, 215u8, 196u8),
+            accent_fg: c(8u8, 20u8, 22u8),
+            selection_bg: c(95u8, 215u8, 196u8),
+            selection_fg: c(8u8, 20u8, 22u8),
+            border: c(43u8, 58u8, 71u8),
+            border_active: c(95u8, 215u8, 196u8),
+            success: c(126u8, 231u8, 135u8),
+            warning: c(242u8, 198u8, 109u8),
+            error: c(255u8, 107u8, 129u8),
+            info: c(122u8, 162u8, 247u8),
+            shadow: c(30u8, 39u8, 48u8),
+            card_bg: c(23u8, 31u8, 39u8),
+            overlay_bg: c(20u8, 27u8, 35u8),
+            menu_bg: c(20u8, 27u8, 35u8),
+            notification_bg: c(23u8, 31u8, 39u8),
+            search_bg: c(242u8, 198u8, 109u8),
+            search_fg: c(20u8, 27u8, 35u8),
+            search_current_bg: c(255u8, 107u8, 129u8),
+            search_current_fg: c(20u8, 27u8, 35u8),
+            status_bg: c(23u8, 31u8, 39u8),
+            status_fg: c(219u8, 228u8, 238u8),
+            status_accent: c(95u8, 215u8, 196u8),
+            border_style: .Rounded,
+        }
+    }
+}
+
+priv fn parse_override(text: str, fallback: vt.PackedColor) -> vt.PackedColor {
+    if text.len() == 0 {
+        fallback
+    } else {
+        lugtty.colors.parse(text) ?? fallback
+    }
+}
+
+pub fn BorderStyle.from_name(name: str) -> BorderStyle {
+    if name == "square" {
+        .Square
+    } else if name == "heavy" {
+        .Heavy
+    } else if name == "ascii" {
+        .Ascii
+    } else if name == "none" {
+        .None
+    } else {
+        .Rounded
+    }
+}
+
+/// Builds the active theme from config. Transparent by default: canvas,
+/// surfaces, shadows and status bar use the terminal's own background unless
+/// the user enables background rendering or sets explicit status background.
+pub fn theme_for_config(cfg: lugtty.config.Config) -> Theme {
+    let base = theme_for(cfg.theme)
+    let s = cfg.theme_settings
+    let default_bg = if s.transparent { vt.PackedColor.default() } else { base.bg }
+    let default_surface = if s.transparent { vt.PackedColor.default() } else { base.surface }
+    let default_overlay = if s.transparent { vt.PackedColor.default() } else { base.overlay_bg }
+    let default_shadow = if s.transparent { vt.PackedColor.default() } else { base.shadow }
+    let t = Theme {
+        fg: parse_override(s.foreground, base.fg),
+        secondary: parse_override(s.secondary, base.secondary),
+        bg: default_bg,
+        surface: default_surface,
+        muted: parse_override(s.muted, base.muted),
+        accent: parse_override(s.accent, base.accent),
+        accent_fg: parse_override(s.accent_foreground, base.accent_fg),
+        selection_bg: parse_override(s.selection, base.selection_bg),
+        selection_fg: parse_override(s.selection_foreground, base.selection_fg),
+        border: parse_override(s.border, base.border),
+        border_active: parse_override(s.border_active, base.border_active),
+        success: parse_override(s.success, base.success),
+        warning: parse_override(s.warning, base.warning),
+        error: parse_override(s.error, base.error),
+        info: parse_override(s.info, base.info),
+        shadow: default_shadow,
+        card_bg: default_surface,
+        overlay_bg: default_overlay,
+        menu_bg: default_overlay,
+        notification_bg: default_surface,
+        search_bg: parse_override(s.search, base.search_bg),
+        search_fg: base.search_fg,
+        search_current_bg: parse_override(s.search_current, base.search_current_bg),
+        search_current_fg: base.search_current_fg,
+        status_bg: vt.PackedColor.default(),
+        status_fg: parse_override(s.status_foreground, base.fg),
+        status_accent: parse_override(s.status_accent, base.accent),
+        border_style: BorderStyle.from_name(s.border_style),
+    }
+    let bg = parse_override(s.background, t.bg)
+    let surface = parse_override(s.surface, t.surface)
+    let shadow = parse_override(s.shadow, t.shadow)
+    let card = parse_override(s.card, surface)
+    let overlay = parse_override(s.overlay, if !surface.is_default() { surface } else { default_overlay })
+    let menu = parse_override(s.menu, overlay)
+    let notification = parse_override(s.notification, card)
+    let status_bg = if s.status_bg.len() > 0 {
+        parse_override(s.status_bg, base.status_bg)
+    } else if s.status_background {
+        if !surface.is_default() { surface } else if !bg.is_default() { bg } else { base.surface }
+    } else {
+        vt.PackedColor.default()
+    }
+    Theme { bg, surface, shadow, card_bg: card, overlay_bg: overlay, menu_bg: menu, notification_bg: notification, status_bg, ..t }
+}
+
+pub fn Theme.plain(t: Theme) -> vt.Style {
+    vt.Style { fg: t.fg, bg: t.bg, underline_color: vt.PackedColor.default(), attrs: 0u16, underline: .None }
+}
+
+pub fn Theme.filled(t: Theme, fg: vt.PackedColor, bg: vt.PackedColor) -> vt.Style {
+    vt.Style { fg, bg, underline_color: vt.PackedColor.default(), attrs: 0u16, underline: .None }
+}
+
+pub fn style_attr(s: vt.Style, attr: u16) -> vt.Style {
+    vt.Style { attrs: s.attrs | attr, ..s }
+}
+
+pub fn style_bold(s: vt.Style) -> vt.Style {
+    style_attr(s, vt.ATTR_BOLD)
+}
+
+pub fn style_underline(s: vt.Style) -> vt.Style {
+    vt.Style { underline: .Single, ..s }
+}
+
+@derive(Copy)
+pub struct FrameCell {
+    pub ch: u32 = 32u32,
+    pub style: vt.Style = vt.Style.default(),
+    pub wide: u8 = 0u8,
+}
+
+pub struct Frame {
+    pub cols: u64,
+    pub rows: u64,
+    pub cells: Vec<FrameCell>,
+    pub cursor_x: u64,
+    pub cursor_y: u64,
+    pub cursor_visible: bool,
+}
+
+pub fn Frame.new(cols: u64, rows: u64, base: vt.Style) -> Frame {
+    let cells = Vec.with_capacity<FrameCell>(cols * rows)
+    let blank = FrameCell { ch: 32u32, style: base, wide: 0u8 }
+    for _i in 0..cols * rows {
+        cells.push(blank)
+    }
+    Frame { cols, rows, cells, cursor_x: 0u64, cursor_y: 0u64, cursor_visible: false }
+}
+
+pub fn Frame.clear(mut f: Frame, base: vt.Style) {
+    f.cells.clear()
+    let blank = FrameCell { ch: 32u32, style: base, wide: 0u8 }
+    for _i in 0..f.cols * f.rows {
+        f.cells.push(blank)
+    }
+    f.cursor_visible = false
+}
+
+pub fn Frame.put(mut f: Frame, x: u64, y: u64, ch: u32, style: vt.Style) {
+    if x >= f.cols || y >= f.rows {
+        return
+    }
+    let idx = y * f.cols + x
+    f.cells[idx] = FrameCell { ch, style, wide: 0u8 }
+}
+
+pub fn Frame.put_wide(mut f: Frame, x: u64, y: u64, ch: u32, style: vt.Style) {
+    if x + 1 >= f.cols || y >= f.rows {
+        f.put(x, y, 32u32, style)
+        return
+    }
+    let idx = y * f.cols + x
+    f.cells[idx] = FrameCell { ch, style, wide: 1u8 }
+    f.cells[idx + 1] = FrameCell { ch: 32u32, style, wide: 2u8 }
+}
+
+pub fn Frame.fill(mut f: Frame, x: u64, y: u64, w: u64, h: u64, ch: u32, style: vt.Style) {
+    let yy = y
+    while yy < y + h && yy < f.rows {
+        let xx = x
+        while xx < x + w && xx < f.cols {
+            f.put(xx, yy, ch, style)
+            xx += 1
+        }
+        yy += 1
+    }
+}
+
+/// Terminal cell width of a Unicode scalar. Combining and zero-width marks
+/// occupy no cells; East Asian wide and emoji ranges occupy two; Nerd Font
+/// private-use glyphs are single-cell.
+pub fn char_width(ch: u32) -> u64 {
+    if ch == 0u32 || ch < 32u32 {
+        return 0u64
+    }
+    if (ch >= 0x0300u32 && ch <= 0x036Fu32) || (ch >= 0x1AB0u32 && ch <= 0x1AFFu32)
+        || (ch >= 0x1DC0u32 && ch <= 0x1DFFu32) || (ch >= 0x20D0u32 && ch <= 0x20FFu32)
+        || (ch >= 0xFE20u32 && ch <= 0xFE2Fu32) || (ch >= 0x200Bu32 && ch <= 0x200Fu32)
+        || ch == 0xFEFFu32 {
+        return 0u64
+    }
+    if (ch >= 0x1100u32 && ch <= 0x115Fu32) || ch == 0x2329u32 || ch == 0x232Au32
+        || (ch >= 0x2E80u32 && ch <= 0x303Eu32) || (ch >= 0x3040u32 && ch <= 0xA4CFu32)
+        || (ch >= 0xAC00u32 && ch <= 0xD7A3u32) || (ch >= 0xF900u32 && ch <= 0xFAFFu32)
+        || (ch >= 0xFE10u32 && ch <= 0xFE19u32) || (ch >= 0xFE30u32 && ch <= 0xFE6Fu32)
+        || (ch >= 0xFF00u32 && ch <= 0xFF60u32) || (ch >= 0xFFE0u32 && ch <= 0xFFE6u32)
+        || (ch >= 0x1F300u32 && ch <= 0x1FAFFu32) || (ch >= 0x20000u32 && ch <= 0x3FFDFu32) {
+        return 2u64
+    }
+    1u64
+}
+
+/// Visible cell width of a string; use this for all layout/alignment math
+/// instead of byte length so Nerd Font and wide glyphs stay aligned.
+pub fn text_width(text: str) -> u64 {
+    let width: u64 = 0u64
+    for ch in text.chars() {
+        width += char_width(ch)
+    }
+    width
+}
+
+pub fn Frame.put_text(mut f: Frame, x: u64, y: u64, text: str, style: vt.Style) -> u64 {
+    if y >= f.rows {
+        return x
+    }
+    let xx = x
+    for ch in text.chars() {
+        if xx >= f.cols {
+            break
+        }
+        let w = char_width(ch)
+        if w == 0u64 {
+            continue
+        }
+        if w >= 2u64 {
+            if xx + 1u64 >= f.cols {
+                break
+            }
+            f.put_wide(xx, y, ch, style)
+            xx += 2u64
+        } else {
+            f.put(xx, y, ch, style)
+            xx += 1u64
+        }
+    }
+    xx
+}
+
+pub fn Frame.put_text_clipped(mut f: Frame, x: u64, y: u64, max_w: u64, text: str, style: vt.Style) -> u64 {
+    if y >= f.rows || x >= f.cols {
+        return x
+    }
+    let limit = if x + max_w > f.cols { f.cols } else { x + max_w }
+    let xx = x
+    for ch in text.chars() {
+        if xx >= limit {
+            break
+        }
+        let w = char_width(ch)
+        if w == 0u64 {
+            continue
+        }
+        if w >= 2u64 {
+            if xx + 2u64 > limit {
+                break
+            }
+            f.put_wide(xx, y, ch, style)
+            xx += 2u64
+        } else {
+            f.put(xx, y, ch, style)
+            xx += 1u64
+        }
+    }
+    xx
+}
+
+/// Draws a 1-cell box border inside the given rectangle. Width/height must
+/// be at least 2 for useful output; degenerate rects are skipped.
+pub fn Frame.draw_box_kind(mut f: Frame, x: u64, y: u64, w: u64, h: u64, style: vt.Style, kind: BorderStyle) {
+    if kind is .None || w < 2 || h < 2 || x >= f.cols || y >= f.rows {
+        return
+    }
+    let x1 = if x + w > f.cols { f.cols } else { x + w }
+    let y1 = if y + h > f.rows { f.rows } else { y + h }
+    let rw = x1 - x
+    let rh = y1 - y
+    if rw < 2 || rh < 2 {
+        return
+    }
+    let tl: u32 = match kind {
+        .Rounded => 0x256Du32,
+        .Square => 0x250Cu32,
+        .Heavy => 0x250Fu32,
+        .Ascii => 43u32,
+        .None => 32u32,
+    }
+    let tr: u32 = match kind {
+        .Rounded => 0x256Eu32,
+        .Square => 0x2510u32,
+        .Heavy => 0x2513u32,
+        .Ascii => 43u32,
+        .None => 32u32,
+    }
+    let bl: u32 = match kind {
+        .Rounded => 0x2570u32,
+        .Square => 0x2514u32,
+        .Heavy => 0x2517u32,
+        .Ascii => 43u32,
+        .None => 32u32,
+    }
+    let br: u32 = match kind {
+        .Rounded => 0x256Fu32,
+        .Square => 0x2518u32,
+        .Heavy => 0x251Bu32,
+        .Ascii => 43u32,
+        .None => 32u32,
+    }
+    let hz: u32 = match kind {
+        .Heavy => 0x2501u32,
+        .Ascii => 45u32,
+        _ => 0x2500u32,
+    }
+    let vt_line: u32 = match kind {
+        .Heavy => 0x2503u32,
+        .Ascii => 124u32,
+        _ => 0x2502u32,
+    }
+    f.put(x, y, tl, style)
+    f.put(x1 - 1, y, tr, style)
+    f.put(x, y1 - 1, bl, style)
+    f.put(x1 - 1, y1 - 1, br, style)
+    let xx = x + 1
+    while xx + 1 < x1 {
+        f.put(xx, y, hz, style)
+        f.put(xx, y1 - 1, hz, style)
+        xx += 1
+    }
+    let yy = y + 1
+    while yy + 1 < y1 {
+        f.put(x, yy, vt_line, style)
+        f.put(x1 - 1, yy, vt_line, style)
+        yy += 1
+    }
+}
+
+pub fn Frame.draw_box(mut f: Frame, x: u64, y: u64, w: u64, h: u64, style: vt.Style) {
+    f.draw_box_kind(x, y, w, h, style, .Square)
+}
+
+pub fn Frame.put_title(mut f: Frame, x: u64, y: u64, max_w: u64, title: str, style: vt.Style) {
+    // Clamp the title inside its border and keep a leading/trailing space.
+    if max_w < 4 || y >= f.rows {
+        return
+    }
+    let limit = if x + max_w > f.cols { f.cols } else { x + max_w }
+    let start = if x + 2 < limit { x + 2 } else { x }
+    let xx = f.put_text_clipped(start, y, limit - start, title, style)
+    let _ = xx
+}
+
+pub fn Frame.ensure_cursor(mut f: Frame, x: u64, y: u64) {
+    f.cursor_x = if x >= f.cols { 0 } else { x }
+    f.cursor_y = if y >= f.rows { 0 } else { y }
+    f.cursor_visible = true
+}
+
+priv fn resolve_color(c: vt.PackedColor, fallback: vt.PackedColor) -> vt.PackedColor {
+    if c.is_default() { fallback } else { c }
+}
+
+pub fn resolve_style(s: vt.Style, theme: Theme) -> vt.Style {
+    vt.Style {
+        fg: resolve_color(s.fg, theme.fg),
+        bg: resolve_color(s.bg, theme.bg),
+        underline_color: resolve_color(s.underline_color, theme.fg),
+        attrs: s.attrs,
+        underline: s.underline,
+    }
+}
+
+priv fn push_color(mut out: std.bytes.Bytes, prefix: str, color: vt.PackedColor) {
+    match color.to_color() {
+        vt.Color.Default => (),
+        vt.Color.Indexed(idx) => {
+            out.push_str(prefix)
+            out.push_str("5;")
+            out.push_u64(idx.to_u64())
+            out.push_byte(59)
+        },
+        vt.Color.Rgb { r, g, b } => {
+            out.push_str(prefix)
+            out.push_str("2;")
+            out.push_u64(r.to_u64())
+            out.push_byte(59)
+            out.push_u64(g.to_u64())
+            out.push_byte(59)
+            out.push_u64(b.to_u64())
+            out.push_byte(59)
+        },
+    }
+}
+
+priv fn push_style_reset(mut out: std.bytes.Bytes, s: vt.Style) {
+    out.push_str("\u{1b}[0;")
+    push_color(mut out, "38;", s.fg)
+    push_color(mut out, "48;", s.bg)
+    if (s.attrs & vt.ATTR_BOLD) != 0u16 { out.push_str("1;") }
+    if (s.attrs & vt.ATTR_DIM) != 0u16 { out.push_str("2;") }
+    if (s.attrs & vt.ATTR_ITALIC) != 0u16 { out.push_str("3;") }
+    if s.underline != .None { out.push_str("4;") }
+    if (s.attrs & vt.ATTR_BLINK) != 0u16 { out.push_str("5;") }
+    if (s.attrs & vt.ATTR_REVERSE) != 0u16 { out.push_str("7;") }
+    if (s.attrs & vt.ATTR_STRIKE) != 0u16 { out.push_str("9;") }
+    // Replace the trailing semicolon with the terminator.
+    out.truncate(out.len() - 1)
+    out.push_byte(109)
+}
+
+priv fn render_row(mut out: std.bytes.Bytes, f: Frame, y: u64, theme: Theme) {
+    let current: vt.Style = vt.Style.default()
+    let has_current = false
+    let x: u64 = 0
+    while x < f.cols {
+        let cell = f.cells[y * f.cols + x]
+        if cell.wide == 2u8 {
+            x += 1
+            continue
+        }
+        let resolved = resolve_style(cell.style, theme)
+        if !has_current || resolved != current {
+            push_style_reset(mut out, resolved)
+            current = resolved
+            has_current = true
+        }
+        let cp: u32 = if cell.ch == 0u32 { 32u32 } else { cell.ch }
+        let _ = out.push_scalar(cp)
+        if cell.wide == 1u8 {
+            x += 2
+        } else {
+            x += 1
+        }
+    }
+    if has_current {
+        out.push_str("\u{1b}[0m")
+    }
+}
+
+/// Renders row diffs from `prev` into `out` and updates `prev`. The caller
+/// clears `out` first and owns sending it. When `force_full` is true all rows
+/// are emitted (first frame, resize, mode switch).
+pub fn render_diff(mut out: std.bytes.Bytes, f: Frame, theme: Theme, mut prev: Vec<str>, force_full: bool) {
+    let full = force_full || prev.len() != f.rows
+    if full {
+        out.push_str("\u{1b}[0m\u{1b}[2J")
+        prev.clear()
+    }
+    out.push_str("\u{1b}[?25l")
+    let y: u64 = 0
+    while y < f.rows {
+        let row = std.bytes.Bytes.new()
+        render_row(mut row, f, y, theme)
+        let text = row.to_str() ?? ""
+        let changed = full || y >= prev.len() || prev[y] != text
+        if changed {
+            out.push_str("\u{1b}[")
+            out.push_u64(y + 1)
+            out.push_str(";1H")
+            out.push_str(text)
+            out.push_str("\u{1b}[0m")
+            if y < prev.len() {
+                prev[y] = text
+            } else {
+                prev.push(text)
+            }
+        }
+        y += 1
+    }
+    if f.cursor_visible && f.cursor_y < f.rows && f.cursor_x < f.cols {
+        out.push_str("\u{1b}[")
+        out.push_u64(f.cursor_y + 1)
+        out.push_byte(59)
+        out.push_u64(f.cursor_x + 1)
+        out.push_str("H\u{1b}[?25h")
+    } else {
+        out.push_str("\u{1b}[?25l")
+    }
+}

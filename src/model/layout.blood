@@ -1,0 +1,417 @@
+namespace lugtty.layout
+
+@derive(Eq)
+pub struct Error {
+    pub line: u64,
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub struct Length {
+    pub is_percent: bool,
+    pub value: u64,
+}
+
+pub struct PaneSpec {
+    pub title: str,
+    pub cwd: str,
+    pub command: Vec<str>,
+    pub shell: bool,
+    pub shell_path: str,
+    pub suspended: bool,
+}
+
+pub fn PaneSpec.new() -> PaneSpec {
+    PaneSpec {
+        title: "shell",
+        cwd: ".",
+        command: Vec.new<str>(),
+        shell: false,
+        shell_path: "",
+        suspended: false,
+    }
+}
+
+pub enum SpecKind {
+    Pane { spec: PaneSpec },
+    Split { axis: lugtty.model.Axis, ratio_bp: u64, first: u64, second: u64 },
+}
+
+pub struct SpecCell {
+    pub id: u64,
+    pub kind: SpecKind,
+    pub parent: u64,
+}
+
+pub struct FloatSpec {
+    pub pane: PaneSpec,
+    pub x: Option<Length>,
+    pub y: Option<Length>,
+    pub width: Length,
+    pub height: Length,
+    pub modal: bool,
+    pub pinned: bool,
+}
+
+pub struct WindowSpec {
+    pub name: str,
+    pub cells: Vec<SpecCell>,
+    pub root: u64,
+    pub floats: Vec<FloatSpec>,
+}
+
+pub struct LayoutSpec {
+    pub name: str,
+    pub windows: Vec<WindowSpec>,
+}
+
+priv fn fail_at(line: u64, message: str) -> Error {
+    Error { line, message: message.clone() }
+}
+
+priv fn parse_axis(node: lugtty.syntax.Node) -> lugtty.model.Axis fails { Error } {
+    let axis = node.prop_str("axis") ?? "columns"
+    if axis == "columns" || axis == "vertical" {
+        lugtty.model.Axis.Columns
+    } else if axis == "rows" || axis == "horizontal" {
+        lugtty.model.Axis.Rows
+    } else {
+        fail fail_at(node.line, "split axis must be 'columns' or 'rows'")
+    }
+}
+
+priv fn parse_ratio_bp(node: lugtty.syntax.Node) -> u64 fails { Error } {
+    match node.prop("ratio") {
+        .Some(lugtty.syntax.Value.Int(value)) => {
+            if value < 1 || value > 99 {
+                fail fail_at(node.line, "split ratio must be between 1 and 99")
+            }
+            value * 100
+        }
+        .Some(lugtty.syntax.Value.Str(text)) => {
+            let raw = if text.ends_with("%") {
+                text[0..text.len() - 1].clone()
+            } else {
+                text.clone()
+            }
+            let value = std.num.parse_u64(raw) ?? 0
+            if value < 1 || value > 99 {
+                fail fail_at(node.line, "split ratio must be between 1 and 99")
+            }
+            value * 100
+        }
+        .Some(lugtty.syntax.Value.Bool(_)) => fail fail_at(node.line, "split ratio must be a number or percent string"),
+        .None => 5000,
+    }
+}
+
+priv fn parse_run_args(node: lugtty.syntax.Node) -> Vec<str> fails { Error } {
+    if node.args.len() == 0 {
+        fail fail_at(node.line, "run requires at least one argv element")
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < node.args.len() {
+        match node.arg_str(i) {
+            .Some(arg) => out.push(arg),
+            .None => fail fail_at(node.line, "run arguments must be strings"),
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_pane(node: lugtty.syntax.Node) -> PaneSpec fails { Error } {
+    let spec = PaneSpec.new()
+    if node.prop_str("title") is .Some(title) {
+        spec.title = title
+    }
+    if node.prop_str("cwd") is .Some(cwd) {
+        spec.cwd = cwd
+    }
+    if node.prop_str("shell") is .Some(shell) {
+        spec.shell_path = shell
+    }
+    if node.prop_bool("suspended") is .Some(suspended) {
+        spec.suspended = suspended
+    }
+    let seen_run = false
+    for child in node.children {
+        match child.name {
+            "run" => {
+                if seen_run {
+                    fail fail_at(child.line, "pane may define only one run or run-shell")
+                }
+                spec.command = parse_run_args(child)?
+                spec.shell = false
+                seen_run = true
+            }
+            "run-shell" => {
+                if seen_run {
+                    fail fail_at(child.line, "pane may define only one run or run-shell")
+                }
+                match child.arg_str(0) {
+                    .Some(script) => {
+                        spec.command = Vec.new<str>()
+                        spec.command.push(script)
+                    }
+                    .None => fail fail_at(child.line, "run-shell requires a command string"),
+                }
+                spec.shell = true
+                seen_run = true
+            }
+            _ => fail fail_at(child.line, "unknown pane child '${child.name}'"),
+        }
+    }
+    spec
+}
+
+priv fn parse_cell(node: lugtty.syntax.Node, mut cells: Vec<SpecCell>, parent: u64, next_id: u64) -> (u64, u64) fails { Error } {
+    match node.name {
+        "pane" => {
+            let spec = parse_pane(node)?
+            let id = next_id
+            cells.push(SpecCell { id, kind: .Pane { spec }, parent })
+            (id, id + 1)
+        }
+        "split" => {
+            let axis = parse_axis(node)?
+            let ratio_bp = parse_ratio_bp(node)?
+            let id = next_id
+            let next = next_id + 1
+            let child_ids = Vec.new<u64>()
+            for child in node.children {
+                match child.name {
+                    "pane" | "split" => {
+                        let (child_id, next_after) = parse_cell(child, mut cells, id, next)?
+                        child_ids.push(child_id)
+                        next = next_after
+                    }
+                    _ => fail fail_at(child.line, "split children must be pane or split nodes"),
+                }
+            }
+            if child_ids.len() != 2 {
+                fail fail_at(node.line, "split requires exactly two children")
+            }
+            cells.push(SpecCell {
+                id,
+                kind: .Split { axis, ratio_bp, first: child_ids[0], second: child_ids[1] },
+                parent,
+            })
+            (id, next)
+        }
+        _ => fail fail_at(node.line, "expected pane or split"),
+    }
+}
+
+priv fn parse_digits(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        let digit = (b - 48).to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+priv fn parse_length_text(text: str, line: u64) -> Length fails { Error } {
+    if text.ends_with("%") {
+        let raw = text[0..text.len() - 1].clone()
+        match parse_digits(raw) {
+            .Some(value) => {
+                if value > 100 {
+                    fail fail_at(line, "percentage length must be between 0 and 100")
+                }
+                Length { is_percent: true, value }
+            }
+            .None => fail fail_at(line, "invalid percentage length '$text'"),
+        }
+    } else {
+        match parse_digits(text) {
+            .Some(value) => Length { is_percent: false, value },
+            .None => fail fail_at(line, "invalid length '$text'"),
+        }
+    }
+}
+
+priv fn parse_length_prop(node: lugtty.syntax.Node, key: str) -> Option<Length> fails { Error } {
+    match node.prop(key) {
+        .Some(lugtty.syntax.Value.Str(text)) => {
+            let len = parse_length_text(text, node.line)?
+            return .Some(len)
+        }
+        .Some(lugtty.syntax.Value.Int(value)) => .Some(Length { is_percent: false, value }),
+        .Some(lugtty.syntax.Value.Bool(_)) => fail fail_at(node.line, "attribute '$key' must be a length"),
+        .None => .None,
+    }
+}
+
+priv fn parse_float(node: lugtty.syntax.Node, move pane: PaneSpec) -> FloatSpec fails { Error } {
+    let x = parse_length_prop(node, "x")?
+    let y = parse_length_prop(node, "y")?
+    let width = parse_length_prop(node, "width")? ?? Length { is_percent: true, value: 70 }
+    let height = parse_length_prop(node, "height")? ?? Length { is_percent: true, value: 60 }
+    if width.value == 0 || height.value == 0 {
+        fail fail_at(node.line, "float width and height must be greater than zero")
+    }
+    let modal = node.prop_bool("modal") ?? false
+    let pinned = node.prop_bool("pinned") ?? false
+    FloatSpec { pane, x, y, width, height, modal, pinned }
+}
+
+priv fn parse_window(node: lugtty.syntax.Node) -> WindowSpec fails { Error } {
+    let name = match node.arg_str(0) {
+        .Some(value) => value,
+        .None => fail fail_at(node.line, "window requires a name"),
+    }
+    let cells = Vec.new<SpecCell>()
+    let floats = Vec.new<FloatSpec>()
+    let root: u64 = 0
+    let next_id: u64 = 1
+    for child in node.children {
+        match child.name {
+            "float" => {
+                let pane = parse_pane(child)?
+                let float = parse_float(child, move pane)?
+                floats.push(float)
+            }
+            "pane" | "split" => {
+                if root != 0 {
+                    fail fail_at(child.line, "window may have only one tiled root (wrap panes in a split)")
+                }
+                let (id, next_after) = parse_cell(child, mut cells, 0, next_id)?
+                root = id
+                next_id = next_after
+            }
+            _ => fail fail_at(child.line, "window children must be pane, split or float"),
+        }
+    }
+    if root == 0 && floats.len() == 0 {
+        let id = 1
+        cells.push(SpecCell { id, kind: .Pane { spec: PaneSpec.new() }, parent: 0 })
+        root = id
+    }
+    WindowSpec { name: name.clone(), cells, root, floats }
+}
+
+pub fn parse(text: str) -> LayoutSpec fails { Error } {
+    let nodes = try {
+        lugtty.syntax.parse(text)?
+    } catch {
+        lugtty.syntax.Error { line, message } => fail Error { line, message: message.clone() },
+    }
+    if nodes.len() != 1 {
+        let line = if nodes.len() > 0 { nodes[0].line } else { 1 }
+        fail fail_at(line, "a layout file must contain exactly one layout node")
+    }
+    let root = nodes[0]
+    if root.name != "layout" {
+        fail fail_at(root.line, "top-level node must be 'layout'")
+    }
+    let name = match root.arg_str(0) {
+        .Some(value) => value,
+        .None => fail fail_at(root.line, "layout requires a name"),
+    }
+    let windows = Vec.new<WindowSpec>()
+    for child in root.children {
+        if child.name != "window" {
+            fail fail_at(child.line, "layout children must be window nodes")
+        }
+        windows.push(parse_window(child)?)
+    }
+    if windows.len() == 0 {
+        fail fail_at(root.line, "layout must contain at least one window")
+    }
+    LayoutSpec { name: name.clone(), windows }
+}
+
+pub fn WindowSpec.cell_index(w: WindowSpec, cell_id: u64) -> Option<u64> {
+    for i in 0..w.cells.len() {
+        if w.cells[i].id == cell_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn WindowSpec.pane_count(w: WindowSpec) -> u64 {
+    let count: u64 = w.floats.len()
+    for c in w.cells {
+        match c.kind {
+            SpecKind.Pane { .. } => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+pub fn LayoutSpec.window(w: LayoutSpec, name: str) -> Option<u64> {
+    for i in 0..w.windows.len() {
+        if w.windows[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn LayoutSpec.pane_count(l: LayoutSpec) -> u64 {
+    let count: u64 = 0
+    for w in l.windows {
+        count += w.pane_count()
+    }
+    count
+}
+
+pub fn LayoutSpec.summary(l: LayoutSpec) -> str {
+    "layout ${l.name}: ${l.windows.len()} window(s), ${l.pane_count()} pane(s)"
+}
+
+priv fn resolve_dim(length: Length, base: u64) -> u64 {
+    if length.is_percent {
+        let value = (base * length.value) / 100
+        if value == 0 && length.value > 0 && base > 0 { 1 } else { value }
+    } else {
+        length.value
+    }
+}
+
+priv fn resolve_offset(length: Length, base: u64, area_start: u64) -> u64 {
+    if length.is_percent {
+        area_start + (base * length.value) / 100
+    } else {
+        area_start + length.value
+    }
+}
+
+pub fn resolve_float_rect(area: lugtty.model.Rect, f: FloatSpec) -> lugtty.model.Rect {
+    let raw_w = resolve_dim(f.width, area.width)
+    let raw_h = resolve_dim(f.height, area.height)
+    let w = if raw_w > area.width { area.width } else { raw_w }
+    let h = if raw_h > area.height { area.height } else { raw_h }
+    let x = if f.x is .Some(off) {
+        resolve_offset(off, area.width, area.x)
+    } else {
+        area.x + (area.width - w) / 2
+    }
+    let y = if f.y is .Some(off) {
+        resolve_offset(off, area.height, area.y)
+    } else {
+        area.y + (area.height - h) / 2
+    }
+    let max_x = area.x + area.width - w
+    let max_y = area.y + area.height - h
+    if x < area.x { x = area.x }
+    if x > max_x { x = max_x }
+    if y < area.y { y = area.y }
+    if y > max_y { y = max_y }
+    lugtty.model.Rect { x, y, width: w, height: h }
+}

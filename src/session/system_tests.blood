@@ -1,0 +1,18 @@
+namespace lugtty.system_tests
+
+test "process cwd resolves the current process and rejects invalid pids" {
+    provide { std.os.Libc } {
+        let pid = std.os.current_pid().to_i32()
+        let cwd = lugtty.system.process_cwd(pid)
+        assert cwd.len() > 0
+        assert cwd.byte(0) == 47u8
+        assert lugtty.system.process_cwd(0) == ""
+        assert lugtty.system.process_cwd(-7) == ""
+    }
+}
+
+test "foreground pgrp rejects invalid descriptors" {
+    provide { std.os.Libc } {
+        assert lugtty.system.foreground_pgrp(-1) == -1
+    }
+}

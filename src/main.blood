@@ -1,0 +1,1220 @@
+namespace lugtty
+
+pub const VERSION: str = "0.1.0"
+
+fn print_out(text: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("lugtty: failed to write output"),
+    }
+}
+
+fn print_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+fn usage() -> str {
+    let parts = Vec.new<str>()
+    parts.push("lugtty ${VERSION} — modern terminal multiplexer\n")
+    parts.push("\n")
+    parts.push("USAGE\n")
+    parts.push("  lugtty [attach [session]]        Attach to the running server\n")
+    parts.push("  lugtty <command> [options]\n")
+    parts.push("\n")
+    parts.push("SESSIONS & TABS\n")
+    parts.push("  a, attach-or-create [session]    Attach, creating the session when missing\n")
+    parts.push("  at, attach [session]             Attach to an existing session\n")
+    parts.push("  n, new [--shell PATH] [name] [cwd]  Create a session\n")
+    parts.push("  ls, list                         List sessions\n")
+    parts.push("  k, kill <session>                Kill a session\n")
+    parts.push("  t, tab new|next|prev|close|select <N>|rename <NAME>\n")
+    parts.push("\n")
+    parts.push("PANES\n")
+    parts.push("  sp, split [--pane ID] [--shell PATH] [--ratio N] <columns|rows> [command]\n")
+    parts.push("  fo, focus <left|right|up|down>\n")
+    parts.push("  fl, float [--pane ID]            Float the active pane in place\n")
+    parts.push("  ti, tile [--pane ID]             Return a floating pane to the tiled layout\n")
+    parts.push("  zm, zoom [--pane ID]             Toggle pane zoom\n")
+    parts.push("  se, send [--pane ID] [--enter] TEXT...\n")
+    parts.push("  r, run [--pane ID] COMMAND...    Type a command and press Enter\n")
+    parts.push("  cap, capture [--pane ID] [--scrollback] [--raw]\n")
+    parts.push("  scr, scroll [--pane ID] <up|down|page-up|page-down|top|bottom> [lines]\n")
+    parts.push("  sr, search [--pane ID] QUERY...  Search pane history\n")
+    parts.push("\n")
+    parts.push("LAYOUTS, CONFIG & NOTIFICATIONS\n")
+    parts.push("  lay, layout check <path> | apply <path> [session]\n")
+    parts.push("  cfg, config check [path]         Validate lugtty.kdl\n")
+    parts.push("  nt, notifications [--clear]      Show or clear notification history\n")
+    parts.push("  ntf, notify [--kind TYPE] TITLE [body]\n")
+    parts.push("\n")
+    parts.push("SERVER\n")
+    parts.push("  st, state                        Show sessions, tabs, panes and clients\n")
+    parts.push("  sd, shutdown                     Stop the background server\n")
+    parts.push("  v, version | h, help             Print version or this help\n")
+    parts.push("\n")
+    parts.push("COMMON OPTIONS\n")
+    parts.push("  --pane ID   Target a pane (default: active pane)\n")
+    parts.push("  -h, --help  Show help\n")
+    parts.push("\n")
+    parts.push("EXAMPLES\n")
+    parts.push("  lugtty a dev                     Attach to 'dev' or create it\n")
+    parts.push("  lugtty n dev ~/code              Create a new session\n")
+    parts.push("  lugtty sp columns && lugtty r 'cargo test'\n")
+    parts.push("  lugtty cap --scrollback --pane 3\n")
+    parts.push("  lugtty lay apply examples/layouts/dev.kdl\n")
+    std.text.join(parts, "")
+}
+
+fn join_args(args: Vec<str>, from: u64) -> str {
+    let parts = Vec.new<str>()
+    let i = from
+    while i < args.len() {
+        if parts.len() > 0 {
+            parts.push(" ")
+        }
+        parts.push(args[i].clone())
+        i += 1
+    }
+    std.text.join(parts, "")
+}
+
+fn parse_u64_opt(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC reply handling and readable formatting helpers
+// ---------------------------------------------------------------------------
+
+struct RpcReply {
+    pub handled: bool,
+    pub ok: bool,
+    pub result: str,
+    pub message: str,
+}
+
+priv fn rpc_reply(move command: lugtty.protocol.Command) -> RpcReply needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let line = lugtty.protocol.encode_request(1u64, move command)
+    let resp = match lugtty.client.rpc_call(line) {
+        .Some(r) => r,
+        .None => {
+            print_err("Error: Cannot reach the lugtty server.")
+            return RpcReply { handled: true, ok: false, result: "", message: "cannot reach server" }
+        },
+    }
+    let doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(resp)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => {
+            print_err("Error: Invalid response from the lugtty server.")
+            return RpcReply { handled: true, ok: false, result: "", message: "invalid response" }
+        },
+    }
+    let root = doc.root()
+    if root.get("error") is .Some(_) {
+        let msg = lugtty.cli.response_error(resp) ?? "request failed"
+        print_err("Error: ${lugtty.cli.human_error_message(msg)}")
+        return RpcReply { handled: true, ok: false, result: "", message: msg }
+    }
+    let result = if root.get("result") is .Some(res) { std.json.DocNode.encode(res) } else { "{}" }
+    RpcReply { handled: false, ok: true, result, message: "" }
+}
+
+priv fn parse_result(result: str) -> Option<std.json.Doc> {
+    let parsed: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(result)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+priv fn j_str(node: std.json.DocNode, key: str, fallback: str) -> str {
+    match node.get(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn j_u64(node: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    match node.get(key) {
+        .Some(v) => v.as_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn j_bool(node: std.json.DocNode, key: str, fallback: bool) -> bool {
+    match node.get(key) {
+        .Some(v) => v.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn opt_json(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> {
+    node.get(key)
+}
+
+priv fn print_usage_error(message: str) -> u8 needs { std.sys.Stdio } {
+    print_err("Error: ${message}")
+    print_err("Run 'lugtty help' for usage.")
+    2u8
+}
+
+// ---------------------------------------------------------------------------
+// Local tools
+// ---------------------------------------------------------------------------
+
+fn cmd_config_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let explicit = args.len() >= 3
+    let path = if explicit { args[2].clone() } else { lugtty.paths.config_path() }
+    if !explicit && !(std.sys.Fs.exists(path) ?? false) {
+        print_out("no config at ${path}; using built-in defaults\n")
+        let cfg = lugtty.config.Config.new()
+        print_out("${cfg.summary()}\nok\n")
+        return 0
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            print_err("Error: Cannot read ${path}.")
+            return 1
+        }
+        std.Malformed { .. } => {
+            print_err("Error: ${path} is not valid UTF-8.")
+            return 1
+        }
+    }
+    let cfg = try {
+        lugtty.config.parse(text)?
+    } catch {
+        lugtty.config.Error { line, message } => {
+            print_err("Error: ${path}:${line}: ${message}")
+            return 1
+        }
+    }
+    print_out("${path}: ok\n${cfg.summary()}\n")
+    0
+}
+
+fn cmd_layout_check(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if args.len() < 3 {
+        return print_usage_error("layout check requires a path")
+    }
+    let path = args[2].clone()
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            print_err("Error: Cannot read ${path}.")
+            return 1
+        }
+        std.Malformed { .. } => {
+            print_err("Error: ${path} is not valid UTF-8.")
+            return 1
+        }
+    }
+    let layout = try {
+        lugtty.layout.parse(text)?
+    } catch {
+        lugtty.layout.Error { line, message } => {
+            print_err("Error: ${path}:${line}: ${message}")
+            return 1
+        }
+    }
+    let lines = Vec.new<str>()
+    lines.push("${path}: ok\n")
+    lines.push("${layout.summary()}\n")
+    for w in layout.windows {
+        lines.push("  window \"${w.name}\": ${w.pane_count()} pane(s), ${w.floats.len()} float(s)\n")
+    }
+    print_out(std.text.join(lines, ""))
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Live server commands
+// ---------------------------------------------------------------------------
+
+fn cmd_new(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let shell = ""
+    let positional = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--shell" && i + 1 < args.len() {
+            shell = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if args[i].starts_with("--") {
+            return print_usage_error("unknown option '${args[i]}' for new")
+        }
+        positional.push(args[i].clone())
+        i += 1
+    }
+    let name = if positional.len() >= 1 { positional[0].clone() } else { "main" }
+    let cwd = if positional.len() >= 2 { positional[1].clone() } else { "." }
+    let reply = rpc_reply(.SessionCreate { name: name.clone(), cwd, shell })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let root = doc.root()
+    let session_id = j_u64(root, "session", 0)
+    let window_id = j_u64(root, "window", 0)
+    let pane_id = j_u64(root, "pane", 0)
+    print_out("Created session ${name} · id ${session_id} · tab ${window_id} · pane ${pane_id}\n")
+    0
+}
+
+fn cmd_list(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let i: u64 = 1
+    while i < args.len() {
+        return print_usage_error("unknown option '${args[i]}' for list")
+    }
+    let reply = rpc_reply(.SessionList)
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let root = doc.root()
+    let sessions = if root.get("sessions") is .Some(s) { s } else { root }
+    let count = sessions.len()
+    if count == 0u64 {
+        print_out("No sessions.\n")
+        return 0
+    }
+    print_out("SESSIONS\n")
+    for i in 0..count {
+        if sessions.at(i) is .Some(s) {
+            let tabs = j_u64(s, "windows", 0)
+            let tabs_label = if tabs == 1u64 { "1 tab" } else { "${tabs} tabs" }
+            let sname = j_str(s, "name", "?")
+            let sid = j_u64(s, "id", 0)
+            print_out("  ${sname}  #${sid}  ·  ${tabs_label}\n")
+        }
+    }
+    0
+}
+
+fn print_pane_line(p: std.json.DocNode, active_pane: u64) needs { std.sys.Stdio } {
+    let pid = j_u64(p, "id", 0)
+    let floating = j_bool(p, "floating", false)
+    let kind = if floating { "float" } else { "tiled" }
+    let rect = opt_json(p, "rect")
+    let mut_dims = "?"
+    match rect {
+        .Some(r) => {
+            let rw = j_u64(r, "width", 0)
+            let rh = j_u64(r, "height", 0)
+            mut_dims = "${rw}x${rh}"
+        },
+        .None => (),
+    }
+    let dims = mut_dims
+    let marker = if pid == active_pane { "●" } else if floating { "◆" } else { "○" }
+    let flags = Vec.new<str>()
+    if floating {
+        flags.push("float")
+    }
+    if j_bool(p, "pinned", false) { flags.push("pinned") }
+    if j_bool(p, "modal", false) { flags.push("modal") }
+    if j_bool(p, "hidden", false) { flags.push("hidden") }
+    let title = j_str(p, "title", "shell")
+    let shell = j_str(p, "shell", "")
+    let shell_part = if shell.len() > 0 { "  shell ${shell}" } else { "" }
+    let flags_text = if flags.len() > 0 { std.text.join(flags, ",") } else { kind.clone() }
+    print_out("        ${marker} #${pid} ${title}  ${flags_text}  ${dims}${shell_part}\n")
+}
+
+fn cmd_state(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let i: u64 = 1
+    while i < args.len() {
+        return print_usage_error("unknown option '${args[i]}' for state")
+    }
+    let reply = rpc_reply(.StateSnapshot)
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let root = doc.root()
+    let sessions = if root.get("sessions") is .Some(s) { s } else { root }
+    let clients = if root.get("clients") is .Some(c) { c } else { root }
+    let scount = sessions.len()
+    let seq = j_u64(root, "seq", 0)
+    let ccount = clients.len()
+    print_out("lugtty ${VERSION}  seq ${seq}  ·  ${scount} session(s)  ·  ${ccount} client(s)\n")
+    if scount == 0u64 {
+        print_out("No sessions.\n")
+    }
+    for si in 0..scount {
+        if sessions.at(si) is .Some(sess) {
+            let sid = j_u64(sess, "id", 0)
+            let name = j_str(sess, "name", "?")
+            let cwd = j_str(sess, "cwd", "")
+            let active_wid = j_u64(sess, "active_window", 0)
+            let windows = if sess.get("windows") is .Some(w) { w } else { sess }
+            let wc = windows.len()
+            print_out("\nSession ${name}  #${sid}  ${cwd}  ·  ${wc} tab(s)\n")
+            for ti in 0..wc {
+                if windows.at(ti) is .Some(w) {
+                    let wid = j_u64(w, "id", 0)
+                    let active_w = wid == active_wid
+                    let mark = if active_w { "▸" } else { " " }
+                    let wname = j_str(w, "name", "?")
+                    let panes = if w.get("panes") is .Some(p) { p } else { w }
+                    let active_pane = j_u64(w, "active_pane", 0)
+                    let floats = 0u64
+                    for pi in 0..panes.len() {
+                        if panes.at(pi) is .Some(p) && j_bool(p, "floating", false) {
+                            floats += 1u64
+                        }
+                    }
+                    let float_part = if floats > 0u64 { " · ${floats} float(s)" } else { "" }
+                    let zoom_part = if j_bool(w, "zoomed", false) { " · zoomed" } else { "" }
+                    print_out("  ${mark} ${ti + 1u64}:${wname}  #${wid}  ·  ${panes.len()} pane(s)${float_part}${zoom_part}  ·  active #${active_pane}\n")
+                    for pi in 0..panes.len() {
+                        if panes.at(pi) is .Some(p) {
+                            print_pane_line(p, active_pane)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if clients.len() > 0u64 {
+        print_out("\nClients\n")
+        for ci in 0..clients.len() {
+            if clients.at(ci) is .Some(c) {
+                let cid = j_u64(c, "id", 0)
+                let cname = j_str(c, "name", "client")
+                let csess = j_u64(c, "session", 0)
+                let ccols = j_u64(c, "cols", 0)
+                let crows = j_u64(c, "rows", 0)
+                let state_text = if j_bool(c, "attached", false) { "attached" } else { "detached" }
+                print_out("  #${cid} ${cname}  session ${csess}  ${ccols}x${crows}  ${state_text}\n")
+            }
+        }
+    }
+    0
+}
+
+fn cmd_split(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let shell = ""
+    let ratio = 50u64
+    let pane_opt: Option<u64> = .None
+    let positional = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--shell" && i + 1 < args.len() {
+            shell = args[i + 1].clone()
+            i += 2
+            continue
+        } else if args[i] == "--pane" && i + 1 < args.len() {
+            let parsed = parse_u64_opt(args[i + 1])
+            if parsed is .None {
+                return print_usage_error("--pane requires a numeric pane id")
+            }
+            pane_opt = parsed
+            i += 2
+            continue
+        } else if args[i] == "--ratio" && i + 1 < args.len() {
+            let parsed = parse_u64_opt(args[i + 1]) ?? 0u64
+            if parsed < 1u64 || parsed > 99u64 {
+                return print_usage_error("--ratio must be between 1 and 99")
+            }
+            ratio = parsed
+            i += 2
+            continue
+        } else if args[i].starts_with("--") {
+            return print_usage_error("unknown option '${args[i]}' for split")
+        }
+        positional.push(args[i].clone())
+        i += 1
+    }
+    let axis_text = if positional.len() >= 1 { positional[0].clone() } else { "columns" }
+    let axis = if axis_text == "rows" || axis_text == "down" || axis_text == "horizontal" {
+        lugtty.model.Axis.Rows
+    } else if axis_text == "columns" || axis_text == "right" || axis_text == "vertical" || axis_text == "vertical-split" {
+        lugtty.model.Axis.Columns
+    } else {
+        return print_usage_error("split axis must be 'columns' or 'rows'")
+    }
+    let command = if positional.len() >= 2 { join_args(positional, 1) } else { "" }
+    let reply = rpc_reply(.PaneSplit { pane: pane_opt, axis, ratio_bp: ratio * 100u64, command, shell })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let pid = j_u64(doc.root(), "pane", 0)
+    print_out("Created pane ${pid}\n")
+    0
+}
+
+fn cmd_focus(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let positional = Vec.new<str>()
+    for i in 1..args.len() {
+        if args[i].starts_with("--") {
+            return print_usage_error("unknown option '${args[i]}' for focus")
+        }
+        positional.push(args[i].clone())
+    }
+    if positional.len() < 1 {
+        return print_usage_error("focus requires left, right, up or down")
+    }
+    let dir_text = positional[0]
+    let direction = if dir_text == "left" {
+        lugtty.model.Direction.Left
+    } else if dir_text == "right" {
+        lugtty.model.Direction.Right
+    } else if dir_text == "up" {
+        lugtty.model.Direction.Up
+    } else if dir_text == "down" {
+        lugtty.model.Direction.Down
+    } else {
+        return print_usage_error("focus direction must be left, right, up or down")
+    }
+    let reply = rpc_reply(.PaneFocus { direction })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let pid = j_u64(doc.root(), "pane", 0)
+    print_out("Focused pane ${pid}\n")
+    0
+}
+
+fn cmd_send(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let pane: Option<u64> = .None
+    let enter = false
+    let parts = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--pane" && i + 1 < args.len() {
+            let id = parse_u64_opt(args[i + 1]) ?? 0u64
+            if id != 0u64 {
+                pane = .Some(id)
+                i += 2
+                continue
+            }
+            return print_usage_error("--pane requires a numeric pane id")
+        } else if args[i] == "--enter" {
+            enter = true
+            i += 1
+            continue
+        }
+        parts.push(args[i].clone())
+        i += 1
+    }
+    if parts.len() == 0 {
+        return print_usage_error("send requires TEXT")
+    }
+    let text = std.text.join(parts, " ")
+    let reply = rpc_reply(.PaneSend { pane, text, enter })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let pid = j_u64(doc.root(), "pane", 0)
+    print_out("Sent to pane ${pid}\n")
+    0
+}
+
+fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let pane: Option<u64> = .None
+    let parts = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--pane" && i + 1 < args.len() {
+            let id = parse_u64_opt(args[i + 1]) ?? 0u64
+            if id != 0u64 {
+                pane = .Some(id)
+                i += 2
+                continue
+            }
+            return print_usage_error("--pane requires a numeric pane id")
+        }
+        parts.push(args[i].clone())
+        i += 1
+    }
+    if parts.len() == 0 {
+        return print_usage_error("run requires COMMAND")
+    }
+    let command = std.text.join(parts, " ")
+    let reply = rpc_reply(.PaneRun { pane, command })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let pid = j_u64(doc.root(), "pane", 0)
+    print_out("Sent command to pane ${pid}\n")
+    0
+}
+
+fn trim_capture_text(text: str) -> str {
+    let lines = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == 10u8 {
+            let mut_end = i
+            while mut_end > start {
+                let b = text.byte(mut_end - 1u64)
+                if b == 32u8 || b == 9u8 || b == 13u8 {
+                    mut_end -= 1u64
+                } else {
+                    break
+                }
+            }
+            lines.push(text[start..mut_end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    while lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        try {
+            let _removed = lines.remove(lines.len() - 1u64)?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn cmd_capture(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let pane: Option<u64> = .None
+    let scrollback = false
+    let raw = false
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--pane" && i + 1 < args.len() {
+            let id = parse_u64_opt(args[i + 1]) ?? 0u64
+            if id != 0u64 {
+                pane = .Some(id)
+                i += 2
+                continue
+            }
+            return print_usage_error("--pane requires a numeric pane id")
+        } else if args[i] == "--scrollback" {
+            scrollback = true
+            i += 1
+            continue
+        } else if args[i] == "--raw" {
+            raw = true
+            i += 1
+            continue
+        }
+        return print_usage_error("unknown option '${args[i]}' for capture")
+    }
+    let reply = rpc_reply(.PaneCapture { pane, scrollback })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let text = j_str(doc.root(), "text", "")
+    if raw {
+        print_out(text)
+    } else {
+        let cleaned = trim_capture_text(text)
+        if cleaned.len() > 0u64 {
+            print_out("${cleaned}\n")
+        }
+    }
+    0
+}
+
+fn cmd_scroll(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let pane: Option<u64> = .None
+    let positional = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--pane" && i + 1 < args.len() {
+            let id = parse_u64_opt(args[i + 1]) ?? 0u64
+            if id != 0u64 {
+                pane = .Some(id)
+                i += 2
+                continue
+            }
+            return print_usage_error("--pane requires a numeric pane id")
+        }
+        positional.push(args[i].clone())
+        i += 1
+    }
+    if positional.len() == 0 {
+        return print_usage_error("scroll requires up, down, page-up, page-down, top or bottom")
+    }
+    let direction = positional[0].clone()
+    if direction != "up" && direction != "down" && direction != "page-up" && direction != "page-down" && direction != "top" && direction != "bottom" {
+        return print_usage_error("scroll direction must be up, down, page-up, page-down, top or bottom")
+    }
+    let amount = if positional.len() >= 2 { parse_u64_opt(positional[1]) ?? 1u64 } else { 1u64 }
+    let reply = rpc_reply(.PaneScroll { pane, direction, amount })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let root = doc.root()
+    let pid = j_u64(root, "pane", 0)
+    let off = j_u64(root, "offset", 0)
+    let sb = j_u64(root, "scrollback", 0)
+    print_out("Pane ${pid}: history offset ${off}/${sb}\n")
+    0
+}
+
+fn cmd_search(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let pane: Option<u64> = .None
+    let parts = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--pane" && i + 1 < args.len() {
+            let id = parse_u64_opt(args[i + 1]) ?? 0u64
+            if id != 0u64 {
+                pane = .Some(id)
+                i += 2
+                continue
+            }
+            return print_usage_error("--pane requires a numeric pane id")
+        }
+        parts.push(args[i].clone())
+        i += 1
+    }
+    if parts.len() == 0 {
+        return print_usage_error("search requires QUERY")
+    }
+    let query = std.text.join(parts, " ")
+    let reply = rpc_reply(.PaneSearch { pane, query: query.clone() })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let root = doc.root()
+    let count = j_u64(root, "count", 0)
+    let pid = j_u64(root, "pane", 0)
+    if count == 0u64 {
+        print_out("No matches for \"${query}\" in pane ${pid}\n")
+        return 0
+    }
+    print_out("Found ${count} match(es) for \"${query}\" in pane ${pid}\n")
+    let matches = if root.get("matches") is .Some(m) { m } else { root }
+    let limit = if matches.len() < 20u64 { matches.len() } else { 20u64 }
+    for mi in 0..limit {
+        if matches.at(mi) is .Some(m) {
+            let row = j_u64(m, "row", 0)
+            let start = j_u64(m, "start", 0)
+            let end = j_u64(m, "end", 0)
+            print_out("  row ${row}  cols ${start}-${end}\n")
+        }
+    }
+    if matches.len() > limit {
+        print_out("  … ${matches.len() - limit} more\n")
+    }
+    0
+}
+
+fn cmd_pane_toggle(kind: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let pane: Option<u64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--pane" && i + 1 < args.len() {
+            let id = parse_u64_opt(args[i + 1]) ?? 0u64
+            if id != 0u64 {
+                pane = .Some(id)
+                i += 2
+                continue
+            }
+            return print_usage_error("--pane requires a numeric pane id")
+        }
+        return print_usage_error("unknown option '${args[i]}' for ${kind}")
+    }
+    let reply = if kind == "float" {
+        rpc_reply(.PaneFloat { pane })
+    } else if kind == "tile" {
+        rpc_reply(.PaneTile { pane })
+    } else {
+        rpc_reply(.PaneZoom { pane })
+    };
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let root = doc.root()
+    if kind == "zoom" {
+        let zoomed = j_bool(root, "zoomed", false)
+        let pid = j_u64(root, "pane", 0)
+        let zlabel = if zoomed { "Zoomed" } else { "Unzoomed" }
+        print_out("${zlabel} pane ${pid}\n")
+    } else if kind == "float" {
+        let pid = j_u64(root, "pane", 0)
+        print_out("Floating pane ${pid}\n")
+    } else {
+        let pid = j_u64(root, "pane", 0)
+        print_out("Tiled pane ${pid}\n")
+    }
+    0
+}
+
+fn cmd_tab(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    if args.len() < 2 {
+        return print_usage_error("tab requires new, next, prev, close, select N or rename NAME")
+    }
+    let sub = args[1].clone()
+    let shell = ""
+    let positional = Vec.new<str>()
+    let j: u64 = 2
+    while j < args.len() {
+        if args[j].starts_with("--") && !(sub == "new" && args[j] == "--shell") {
+            return print_usage_error("unknown option '${args[j]}' for tab")
+        }
+        if sub == "new" && args[j] == "--shell" && j + 1 < args.len() {
+            shell = args[j + 1].clone()
+            j += 2
+            continue
+        }
+        positional.push(args[j].clone())
+        j += 1
+    }
+    if sub == "new" {
+        let name = if positional.len() >= 1 { positional[0].clone() } else { "shell" }
+        let reply = rpc_reply(.WindowNew { session: .None, name, cwd: "", command: "", shell })
+        if reply.handled {
+            return if reply.ok { 0 } else { 1 }
+        }
+        if !reply.ok {
+            return 1
+        }
+        let doc = match parse_result(reply.result) {
+            .Some(d) => d,
+            .None => return 1,
+        };
+        let root = doc.root()
+        let win = j_u64(root, "window", 0)
+        let pane = j_u64(root, "pane", 0)
+        print_out("Created tab ${win} (pane ${pane})\n")
+        return 0
+    } else if sub == "next" || sub == "prev" {
+        let cmd = if sub == "next" { lugtty.protocol.Command.WindowNext { session: .None } } else { lugtty.protocol.Command.WindowPrev { session: .None } }
+        let reply = rpc_reply(cmd)
+        if reply.handled {
+            return if reply.ok { 0 } else { 1 }
+        }
+        if !reply.ok {
+            return 1
+        }
+        let doc = match parse_result(reply.result) {
+            .Some(d) => d,
+            .None => return 1,
+        };
+        let win = j_u64(doc.root(), "window", 0)
+        print_out("Selected tab ${win}\n")
+        return 0
+    } else if sub == "close" {
+        let reply = rpc_reply(.WindowClose { window: .None })
+        if reply.handled {
+            return if reply.ok { 0 } else { 1 }
+        }
+        if !reply.ok {
+            return 1
+        }
+        let doc = match parse_result(reply.result) {
+            .Some(d) => d,
+            .None => return 1,
+        };
+        let root = doc.root()
+        let closed_session = j_bool(root, "closed_session", false)
+        let suffix = if closed_session { " · session closed" } else { "" }
+        let win = j_u64(root, "window", 0)
+        let panes_closed = j_u64(root, "closed_panes", 0)
+        print_out("Closed tab ${win} (${panes_closed} pane(s))${suffix}\n")
+        return 0
+    } else if sub == "select" {
+        if positional.len() < 1 {
+            return print_usage_error("tab select requires an index")
+        }
+        let idx = parse_u64_opt(positional[0]) ?? 0u64
+        if idx == 0u64 {
+            return print_usage_error("tab select index must be a positive integer")
+        }
+        let reply = rpc_reply(.WindowSelect { session: .None, window: .None, index: .Some(idx) })
+        if reply.handled {
+            return if reply.ok { 0 } else { 1 }
+        }
+        if !reply.ok {
+            return 1
+        }
+        let doc = match parse_result(reply.result) {
+            .Some(d) => d,
+            .None => return 1,
+        };
+        let win = j_u64(doc.root(), "window", 0)
+        print_out("Selected tab ${win}\n")
+        return 0
+    } else if sub == "rename" {
+        if positional.len() < 1 {
+            return print_usage_error("tab rename requires NAME")
+        }
+        let name = std.text.join(positional, " ")
+        let reply = rpc_reply(.WindowRename { window: .None, name: name.clone() })
+        if reply.handled {
+            return if reply.ok { 0 } else { 1 }
+        }
+        if !reply.ok {
+            return 1
+        }
+        let doc = match parse_result(reply.result) {
+            .Some(d) => d,
+            .None => return 1,
+        };
+        let win = j_u64(doc.root(), "window", 0)
+        print_out("Renamed tab ${win} to \"${name}\"\n")
+        return 0
+    }
+    print_usage_error("tab requires new, next, prev, close, select N or rename NAME")
+}
+
+fn cmd_layout(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    if args.len() >= 2 && args[1] == "check" {
+        return cmd_layout_check(args)
+    } else if args.len() >= 2 && args[1] == "apply" {
+        let positional = Vec.new<str>()
+        for i in 2..args.len() {
+            if args[i].starts_with("--") {
+                return print_usage_error("unknown option '${args[i]}' for layout apply")
+            }
+            positional.push(args[i].clone())
+        }
+        if positional.len() < 1 {
+            return print_usage_error("layout apply requires a path")
+        }
+        let path = positional[0].clone()
+        let session: Option<u64> = if positional.len() >= 2 && parse_u64_opt(positional[1]) is .Some(sid) { .Some(sid) } else { .None }
+        let reply = rpc_reply(.LayoutApply { path, session })
+        if reply.handled {
+            return if reply.ok { 0 } else { 1 }
+        }
+        if !reply.ok {
+            return 1
+        }
+        let doc = match parse_result(reply.result) {
+            .Some(d) => d,
+            .None => return 1,
+        };
+        let sid = j_u64(doc.root(), "session", 0)
+        print_out("Applied layout to session ${sid}\n")
+        return 0
+    }
+    print_usage_error("layout requires check <path> or apply <path> [session]")
+}
+
+fn cmd_kill(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    if args.len() < 2 {
+        return print_usage_error("kill requires a session id")
+    }
+    let i: u64 = 1
+    let id_text = args[args.len() - 1].clone()
+    while i + 1 < args.len() {
+        return print_usage_error("unknown option '${args[i]}' for kill")
+    }
+    let id = parse_u64_opt(id_text) ?? 0u64
+    if id == 0u64 {
+        return print_usage_error("kill session id must be a positive integer")
+    }
+    let reply = rpc_reply(.SessionKill { session: .Some(id) })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let sid = j_u64(doc.root(), "session", 0)
+    print_out("Killed session ${sid}\n")
+    0
+}
+
+fn flatten_body(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 10u8 {
+            out.push_str(" · ")
+        } else if b != 13u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn cmd_notifications(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let clear = false
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--clear" {
+            clear = true
+        } else {
+            return print_usage_error("unknown option '${args[i]}' for notifications")
+        }
+        i += 1
+    }
+    if clear {
+        let reply = rpc_reply(.NotificationClear)
+        if reply.handled {
+            return if reply.ok { 0 } else { 1 }
+        }
+        if !reply.ok {
+            return 1
+        }
+        print_out("Cleared notification history.\n")
+        return 0
+    }
+    let reply = rpc_reply(.NotificationList)
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let root = doc.root()
+    let items = if root.get("notifications") is .Some(n) { n } else { root }
+    let unread = j_u64(root, "unread", 0)
+    if items.len() == 0u64 {
+        print_out("No notifications.\n")
+        return 0
+    }
+    print_out("NOTIFICATIONS  ·  ${items.len()} total  ·  ${unread} unread\n")
+    for i in 0..items.len() {
+        if items.at(i) is .Some(n) {
+            let age_ms = j_u64(n, "age_ms", 0)
+            let age_ns = age_ms * 1_000_000u64
+            let age = lugtty.notify.format_duration(age_ns)
+            let read = if j_bool(n, "read", false) { " " } else { "*" }
+            let kind_name = j_str(n, "kind", "notice")
+            let title = j_str(n, "title", "")
+            let body = flatten_body(j_str(n, "body", ""))
+            print_out("  ${read} ${kind_name}  ${title}  —  ${body}  (${age})\n")
+        }
+    }
+    0
+}
+
+fn cmd_notify(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Process, std.sys.Clock } {
+    let kind = "notice"
+    let parts = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--kind" && i + 1 < args.len() {
+            let k = args[i + 1].clone()
+            if k != "warning" && k != "error" && k != "success" && k != "notice" {
+                return print_usage_error("notify kind must be warning, error, success or notice")
+            }
+            kind = k
+            i += 2
+            continue
+        }
+        parts.push(args[i].clone())
+        i += 1
+    }
+    if parts.len() == 0 {
+        return print_usage_error("notify requires TITLE [body]")
+    }
+    let title = parts[0].clone()
+    let body = if parts.len() > 1 { join_args(parts, 1) } else { "" }
+    let reply = rpc_reply(.NotificationSend { title, body, kind })
+    if reply.handled {
+        return if reply.ok { 0 } else { 1 }
+    }
+    if !reply.ok {
+        return 1
+    }
+    let doc = match parse_result(reply.result) {
+        .Some(d) => d,
+        .None => return 1,
+    };
+    let nid = j_u64(doc.root(), "id", 0)
+    print_out("Notification sent (id ${nid})\n")
+    0
+}
+
+fn cmd_shutdown(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix } {
+    let i: u64 = 1
+    while i < args.len() {
+        return print_usage_error("unknown option '${args[i]}' for shutdown")
+    }
+    let line = lugtty.protocol.encode_request(1u64, .ServerShutdown)
+    let resp = match lugtty.client.rpc_call_connect_only(line) {
+        .Some(r) => r,
+        .None => {
+            print_out("No server running.\n")
+            return 0
+        },
+    }
+    let doc = try {
+        std.json.Doc.parse(resp)?
+    } catch {
+        std.json.Bad { .. } => {
+            print_err("Error: Invalid response from the lugtty server.")
+            return 1
+        }
+    }
+    if doc.root().get("error") is .Some(_) {
+        let msg = lugtty.cli.response_error(resp) ?? "shutdown failed"
+        print_err("Error: ${lugtty.cli.human_error_message(msg)}")
+        return 1
+    }
+    print_out("Server stopped.\n")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Tty } {
+    provide { pty.PtySys, std.os.Libc } {
+        main_body()
+    }
+}
+
+fn main_body() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Tty, pty.PtySys } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        return lugtty.client.attach_interactive("")
+    }
+    let raw_command = args[0].clone()
+    let command = lugtty.cli.canonical(raw_command)
+    match command {
+        "version" | "--version" | "-V" => {
+            print_out("lugtty ${VERSION}\n")
+            0
+        }
+        "help" | "--help" | "-h" => {
+            print_out(usage())
+            0
+        }
+        "__server" => lugtty.runtime.server_main(),
+        "attach-or-create" => {
+            if args.len() > 2 {
+                return print_usage_error("attach-or-create takes at most one session name")
+            }
+            let session = if args.len() >= 2 { args[1].clone() } else { "" }
+            lugtty.client.attach_interactive_create(session)
+        }
+        "attach" => {
+            if args.len() > 2 {
+                return print_usage_error("attach takes at most one session name")
+            }
+            let session = if args.len() >= 2 { args[1].clone() } else { "" }
+            lugtty.client.attach_interactive(session)
+        }
+        "new" => cmd_new(args),
+        "list" => cmd_list(args),
+        "state" => cmd_state(args),
+        "kill" => cmd_kill(args),
+        "split" => cmd_split(args),
+        "focus" => cmd_focus(args),
+        "send" => cmd_send(args),
+        "run" => cmd_run(args),
+        "capture" => cmd_capture(args),
+        "scroll" => cmd_scroll(args),
+        "search" => cmd_search(args),
+        "float" | "tile" | "zoom" => cmd_pane_toggle(command, args),
+        "tab" => cmd_tab(args),
+        "notifications" => cmd_notifications(args),
+        "notify" => cmd_notify(args),
+        "shutdown" => cmd_shutdown(args),
+        "config" => {
+            if args.len() >= 2 && args[1] == "check" {
+                cmd_config_check(args)
+            } else {
+                print_usage_error("config requires check [path]")
+            }
+        }
+        "layout" => cmd_layout(args),
+        _ => {
+            print_err("Error: Unknown command '${raw_command}'.")
+            print_err("Run 'lugtty help' for usage.")
+            2
+        }
+    }
+}

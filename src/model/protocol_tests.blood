@@ -1,0 +1,321 @@
+namespace lugtty.protocol_tests
+
+test "session.create request roundtrip" {
+    let wire = lugtty.protocol.encode_request(7, .SessionCreate { name: "dev", cwd: "/tmp/app", shell: "/bin/zsh" })
+    assert wire.contains("\"jsonrpc\":\"2.0\"")
+    assert wire.contains("\"method\":\"session.create\"")
+    let req = lugtty.protocol.decode_request(wire)?
+    assert req.id == 7
+    match req.command {
+        lugtty.protocol.Command.SessionCreate { name, cwd, shell } => {
+            assert name == "dev"
+            assert cwd == "/tmp/app"
+            assert shell == "/bin/zsh"
+        }
+        _ => assert false,
+    }
+}
+
+test "pane.split request roundtrip with optional fields" {
+    let cmd = lugtty.protocol.Command.PaneSplit {
+        pane: .Some(4),
+        axis: .Rows,
+        ratio_bp: 6200,
+        command: "cargo test",
+        shell: "/usr/bin/fish",
+    }
+    let wire = lugtty.protocol.encode_request(9, move cmd)
+    let req = lugtty.protocol.decode_request(wire)?
+    assert req.id == 9
+    match req.command {
+        lugtty.protocol.Command.PaneSplit { pane, axis, ratio_bp, command, shell } => {
+            assert pane == .Some(4)
+            assert axis == .Rows
+            assert ratio_bp == 6200
+            assert command == "cargo test"
+            assert shell == "/usr/bin/fish"
+        }
+        _ => assert false,
+    }
+}
+
+test "pane.focus and pane.close decode" {
+    let focus = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pane.focus\",\"params\":{\"direction\":\"left\"}}")?
+    match focus.command {
+        lugtty.protocol.Command.PaneFocus { direction } => assert direction == .Left,
+        _ => assert false,
+    }
+    let close = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pane.close\",\"params\":{}}")?
+    match close.command {
+        lugtty.protocol.Command.PaneClose { pane } => assert pane == .None,
+        _ => assert false,
+    }
+}
+
+test "decode rejects malformed and invalid JSON-RPC" {
+    let bad = try {
+        let req = lugtty.protocol.decode_request("not json")?
+        req.id
+    } catch {
+        lugtty.protocol.Error.BadJson => 1,
+        err => fail err,
+    }
+    assert bad == 1
+    let version = try {
+        let req = lugtty.protocol.decode_request("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"session.list\"}")?
+        req.id
+    } catch {
+        lugtty.protocol.Error.UnsupportedVersion => 1,
+        err => fail err,
+    }
+    assert version == 1
+    let unknown = try {
+        let req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pane.explode\",\"params\":{}}")?
+        req.id
+    } catch {
+        lugtty.protocol.Error.UnknownMethod => 1,
+        err => fail err,
+    }
+    assert unknown == 1
+}
+
+test "decode reports missing and invalid params" {
+    let missing = try {
+        let req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pane.split\",\"params\":{}}")?
+        req.id
+    } catch {
+        lugtty.protocol.Error.MissingParam(name) => {
+            assert name == "axis"
+            1
+        }
+        err => fail err,
+    }
+    assert missing == 1
+    let invalid = try {
+        let req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"pane.split\",\"params\":{\"axis\":\"rows\",\"ratio\":100}}")?
+        req.id
+    } catch {
+        lugtty.protocol.Error.InvalidParam(name) => {
+            assert name == "ratio"
+            1
+        }
+        err => fail err,
+    }
+    assert invalid == 1
+}
+
+test "response and event encoders are valid JSON" {
+    let ok = lugtty.protocol.encode_ok(5, "{\"pane\":12}")
+    assert ok == "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"pane\":12}}"
+    let err = lugtty.protocol.encode_error(6, lugtty.protocol.Error.MissingParam("axis"))
+    assert err.contains("\"kind\":\"invalid_argument\"")
+    assert err.contains("\"code\":-32602")
+    let ev = lugtty.protocol.encode_event(42, "pane.exited", "{\"pane\":3}")
+    assert ev.contains("\"seq\":42")
+    assert ev.contains("\"type\":\"pane.exited\"")
+}
+
+test "frame header and payload roundtrip" {
+    let payload = Vec.new<u8>()
+    payload.push(104)
+    payload.push(105)
+    let frame = lugtty.protocol.Frame {
+        header: lugtty.protocol.FrameHeader { channel: 7, kind: .Data, length: 2 },
+        payload,
+    }
+    let bytes = lugtty.protocol.encode_frame(move frame)
+    assert bytes.len() == 11
+    assert bytes[0] == 7
+    assert bytes[4] == 0
+    assert bytes[5] == 2
+    let back = lugtty.protocol.decode_frame(bytes)?
+    assert back.header.channel == 7
+    assert back.header.kind == .Data
+    assert back.header.length == 2
+    assert back.payload.len() == 2
+    assert back.payload[0] == 104
+}
+
+test "resize payload and invalid frames" {
+    let resize = lugtty.protocol.encode_resize(120, 40)
+    assert resize.len() == 8
+    assert resize[0] == 120
+    assert resize[4] == 40
+    let short = try {
+        let h = lugtty.protocol.decode_header([1, 2])?
+        h.channel
+    } catch {
+        lugtty.protocol.Error.InvalidFrame => 1,
+        err => fail err,
+    }
+    assert short == 1
+    let too_large = try {
+        let h = lugtty.protocol.decode_header([0, 0, 0, 0, 0, 255, 255, 255, 1])?
+        h.channel
+    } catch {
+        lugtty.protocol.Error.FrameTooLarge => 1,
+        err => fail err,
+    }
+    assert too_large == 1
+    let kind = try {
+        let h = lugtty.protocol.decode_header([0, 0, 0, 0, 99, 0, 0, 0, 0])?
+        h.channel
+    } catch {
+        lugtty.protocol.Error.UnsupportedFrameKind(tag) => {
+            assert tag == 99
+            1
+        }
+        err => fail err,
+    }
+    assert kind == 1
+}
+
+test "extended automation requests roundtrip and aliases decode" {
+    let send_wire = lugtty.protocol.encode_request(1, .PaneSend { pane: .Some(3), text: "ls\n", enter: true })
+    let send_req = lugtty.protocol.decode_request(send_wire)?
+    match send_req.command {
+        lugtty.protocol.Command.PaneSend { pane, text, enter } => {
+            assert pane == .Some(3)
+            assert text == "ls\n"
+            assert enter
+        }
+        _ => assert false,
+    }
+    let run_req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pane.exec\",\"params\":{\"command\":\"echo hi\"}}")?
+    match run_req.command {
+        lugtty.protocol.Command.PaneRun { command, .. } => assert command == "echo hi",
+        _ => assert false,
+    }
+    let capture_req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"pane.output\",\"params\":{\"scrollback\":true}}")?
+    match capture_req.command {
+        lugtty.protocol.Command.PaneCapture { scrollback, .. } => assert scrollback,
+        _ => assert false,
+    }
+    let tab_wire = lugtty.protocol.encode_request(4, .WindowNew { session: .Some(2), name: "logs", cwd: "/tmp", command: "tail", shell: "" })
+    let tab_req = lugtty.protocol.decode_request(tab_wire)?
+    match tab_req.command {
+        lugtty.protocol.Command.WindowNew { session, name, cwd, command, shell } => {
+            assert session == .Some(2)
+            assert name == "logs"
+            assert cwd == "/tmp"
+            assert command == "tail"
+            assert shell == ""
+        }
+        _ => assert false,
+    }
+    let alias_req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tab.create\",\"params\":{\"name\":\"x\"}}")?
+    match alias_req.command {
+        lugtty.protocol.Command.WindowNew { name, .. } => assert name == "x",
+        _ => assert false,
+    }
+    let layout_wire = lugtty.protocol.encode_request(6, .LayoutApply { path: "dev.kdl", session: .Some(1) })
+    let layout_req = lugtty.protocol.decode_request(layout_wire)?
+    match layout_req.command {
+        lugtty.protocol.Command.LayoutApply { path, session } => {
+            assert path == "dev.kdl"
+            assert session == .Some(1)
+        }
+        _ => assert false,
+    }
+    let attach_wire = lugtty.protocol.encode_request(7, .Attach { session: "dev", name: "client", cols: 100, rows: 30 })
+    let attach_req = lugtty.protocol.decode_request(attach_wire)?
+    match attach_req.command {
+        lugtty.protocol.Command.Attach { session, cols, rows, .. } => {
+            assert session == "dev"
+            assert cols == 100 && rows == 30
+        }
+        _ => assert false,
+    }
+    let shutdown_wire = lugtty.protocol.encode_request(8, .ServerShutdown)
+    assert shutdown_wire.contains("server.shutdown")
+    let shutdown_req = lugtty.protocol.decode_request(shutdown_wire)?
+    assert shutdown_req.command is .ServerShutdown
+}
+
+test "scroll, search, select and copy commands roundtrip" {
+    let scroll_wire = lugtty.protocol.encode_request(1, .PaneScroll { pane: .Some(3), direction: "up", amount: 7u64 })
+    let scroll_req = lugtty.protocol.decode_request(scroll_wire)?
+    match scroll_req.command {
+        lugtty.protocol.Command.PaneScroll { pane, direction, amount } => {
+            assert pane == .Some(3)
+            assert direction == "up"
+            assert amount == 7u64
+        }
+        _ => assert false,
+    }
+    let search_req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"pane.search\",\"params\":{\"query\":\"needle\"}}")?
+    match search_req.command {
+        lugtty.protocol.Command.PaneSearch { query, .. } => assert query == "needle",
+        _ => assert false,
+    }
+    let select_wire = lugtty.protocol.encode_request(3, .PaneSelect {
+        pane: .None,
+        start_row: 2u64,
+        start_col: 1u64,
+        end_row: 2u64,
+        end_col: 8u64,
+        kind: "word",
+    })
+    let select_req = lugtty.protocol.decode_request(select_wire)?
+    match select_req.command {
+        lugtty.protocol.Command.PaneSelect { start_row, start_col, end_row, end_col, kind, .. } => {
+            assert start_row == 2u64 && start_col == 1u64
+            assert end_row == 2u64 && end_col == 8u64
+            assert kind == "word"
+        }
+        _ => assert false,
+    }
+    let copy_req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"pane.copy\",\"params\":{\"pane\":5}}")?
+    match copy_req.command {
+        lugtty.protocol.Command.PaneCopy { pane } => assert pane == .Some(5),
+        _ => assert false,
+    }
+    let bad_scroll = try {
+        let req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"pane.scroll\",\"params\":{\"direction\":\"sideways\"}}")?
+        let _ = req.id
+        false
+    } catch {
+        lugtty.protocol.Error.InvalidParam(_) => true,
+        err => fail err,
+    }
+    assert bad_scroll
+}
+
+
+test "explicit pane targets encode as valid JSON and notification commands roundtrip" {
+    let float_wire = lugtty.protocol.encode_request(1, .PaneFloat { pane: .Some(7) })
+    assert float_wire.contains("\"pane\":7")
+    assert !float_wire.contains("{,")
+    let float_req = lugtty.protocol.decode_request(float_wire)?
+    match float_req.command {
+        lugtty.protocol.Command.PaneFloat { pane } => assert pane == .Some(7),
+        _ => assert false,
+    }
+    let tile_req = lugtty.protocol.decode_request(lugtty.protocol.encode_request(2, .PaneTile { pane: .Some(9) }))?
+    match tile_req.command {
+        lugtty.protocol.Command.PaneTile { pane } => assert pane == .Some(9),
+        _ => assert false,
+    }
+    let clear_wire = lugtty.protocol.encode_request(3, .NotificationClear)
+    let clear_req = lugtty.protocol.decode_request(clear_wire)?
+    assert clear_req.command is .NotificationClear
+    let send_wire = lugtty.protocol.encode_request(4, .NotificationSend { title: "Build", body: "done", kind: "success" })
+    let send_req = lugtty.protocol.decode_request(send_wire)?
+    match send_req.command {
+        lugtty.protocol.Command.NotificationSend { title, body, kind } => {
+            assert title == "Build"
+            assert body == "done"
+            assert kind == "success"
+        }
+        _ => assert false,
+    }
+    let bad_notice = try {
+        let req = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"notifications.send\",\"params\":{\"title\":\"x\",\"kind\":\"loud\"}}")?
+        let _ = req.id
+        false
+    } catch {
+        lugtty.protocol.Error.InvalidParam(_) => true,
+        err => fail err,
+    }
+    assert bad_notice
+}

@@ -1,0 +1,86 @@
+namespace lugtty.paths
+
+// Shared runtime paths and small process helpers used by the CLI, server and
+// attach client.
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if xdg.len() > 0 {
+        "${xdg}/lugtty/lugtty.kdl"
+    } else {
+        let home = std.sys.Env.var("HOME") ?? "."
+        "${home}/.config/lugtty/lugtty.kdl"
+    }
+}
+
+/// Expands a `~/`-prefixed path against HOME; other paths pass through.
+pub fn expand_path(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? "."
+        "${home}/${path[2..]}"
+    } else {
+        path.clone()
+    }
+}
+
+/// Resolves the layouts directory: explicit config value (with `~/` expansion)
+/// or the XDG config directory's `layouts` subfolder.
+pub fn layouts_dir(configured: str) -> str needs { std.sys.Env } {
+    if configured.len() > 0 {
+        return expand_path(configured)
+    }
+    let cfg = config_path()
+    let dir = std.path.parent(cfg) ?? "."
+    "${dir}/layouts"
+}
+
+pub fn runtime_dir() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if xdg.len() > 0 {
+        return "${xdg}/lugtty"
+    }
+    let uid = std.os.current_euid() ?? 0u32
+    "/tmp/lugtty-${uid}"
+}
+
+pub fn socket_path() -> str needs { std.sys.Env } {
+    "${runtime_dir()}/lugtty.sock"
+}
+
+pub fn ensure_runtime_dir() needs { std.sys.Env, std.os.Libc } {
+    let dir = runtime_dir()
+    try {
+        std.os.mkdir_all(dir)?
+    } catch {
+        std.os.Errno { .. } => (),
+    }
+}
+
+pub fn self_exe() -> str needs { std.os.Libc, std.sys.Env } {
+    let fallback = std.sys.Env.var("LUGTTY_BIN") ?? "lugtty"
+    if std.os.target_os() == 0u8 {
+        let root = try {
+            std.os.DirFd.open_dir("/")?
+        } catch {
+            std.os.Errno { .. } => return fallback
+        }
+        let buf: [u8; 4096] = [0u8; 4096]
+        let n = try {
+            root.borrow_dir().readlinkat("proc/self/exe", mut buf)?
+        } catch {
+            std.os.Errno { .. } => 0u64
+        }
+        std.os.DirFd.close_quiet(move root)
+        if n > 0 && n < 4096 {
+            let path = std.text.from_utf8_lossy(buf[0..n])
+            if path.len() > 0 {
+                return path
+            }
+        }
+    }
+    let env_path = std.sys.Env.var("_") ?? ""
+    if env_path.len() > 0 {
+        return env_path
+    }
+    fallback
+}

@@ -1,0 +1,791 @@
+namespace lugtty.protocol
+
+@derive(Eq)
+pub enum Error {
+    BadJson,
+    UnsupportedVersion,
+    UnknownMethod,
+    MissingParam(str),
+    InvalidParam(str),
+    FrameTooLarge,
+    InvalidFrame,
+    UnsupportedFrameKind(u64),
+    NotFound,
+    DuplicateSession(str),
+    InvalidSessionName,
+    InvalidState,
+}
+
+pub fn Error.code(e: Error) -> i64 {
+    match e {
+        Error.BadJson => -32700,
+        Error.UnsupportedVersion => -32000,
+        Error.UnknownMethod => -32601,
+        Error.MissingParam(_) | Error.InvalidParam(_) => -32602,
+        Error.FrameTooLarge => -32010,
+        Error.InvalidFrame => -32011,
+        Error.UnsupportedFrameKind(_) => -32012,
+        Error.NotFound => -32004,
+        Error.DuplicateSession(_) => -32005,
+        Error.InvalidSessionName => -32006,
+        Error.InvalidState => -32009,
+    }
+}
+
+pub fn Error.kind(e: Error) -> str {
+    match e {
+        Error.BadJson => "bad_json",
+        Error.UnsupportedVersion => "unsupported_version",
+        Error.UnknownMethod => "unknown_method",
+        Error.MissingParam(_) | Error.InvalidParam(_) => "invalid_argument",
+        Error.FrameTooLarge => "frame_too_large",
+        Error.InvalidFrame => "invalid_frame",
+        Error.UnsupportedFrameKind(_) => "unsupported_frame",
+        Error.NotFound => "not_found",
+        Error.DuplicateSession(_) => "duplicate_session",
+        Error.InvalidSessionName => "invalid_session_name",
+        Error.InvalidState => "invalid_state",
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.BadJson => "request is not valid JSON",
+        Error.UnsupportedVersion => "only JSON-RPC 2.0 is supported",
+        Error.UnknownMethod => "unknown method",
+        Error.MissingParam(name) => "missing parameter '$name'",
+        Error.InvalidParam(name) => "invalid parameter '$name'",
+        Error.FrameTooLarge => "frame payload exceeds 16 MiB",
+        Error.InvalidFrame => "malformed frame header",
+        Error.UnsupportedFrameKind(tag) => "unsupported frame kind ${tag}",
+        Error.NotFound => "object not found",
+        Error.DuplicateSession(name) => "session '$name' already exists",
+        Error.InvalidSessionName => "invalid session name: use 1-64 characters without spaces or '/'",
+        Error.InvalidState => "operation is not valid in the current state",
+    }
+}
+
+pub enum Command {
+    SessionCreate { name: str, cwd: str, shell: str },
+    SessionList,
+    SessionKill { session: Option<u64> },
+    SessionRename { session: Option<u64>, name: str },
+    PaneSplit { pane: Option<u64>, axis: lugtty.model.Axis, ratio_bp: u64, command: str, shell: str },
+    PaneFocus { direction: lugtty.model.Direction },
+    PaneClose { pane: Option<u64> },
+    PaneFloat { pane: Option<u64> },
+    PaneTile { pane: Option<u64> },
+    PaneZoom { pane: Option<u64> },
+    PaneResize { pane: Option<u64>, direction: lugtty.model.Direction, step: u64 },
+    PaneSend { pane: Option<u64>, text: str, enter: bool },
+    PaneRun { pane: Option<u64>, command: str },
+    PaneCapture { pane: Option<u64>, scrollback: bool },
+    PaneScroll { pane: Option<u64>, direction: str, amount: u64 },
+    PaneSearch { pane: Option<u64>, query: str },
+    PaneSelect { pane: Option<u64>, start_row: u64, start_col: u64, end_row: u64, end_col: u64, kind: str },
+    PaneCopy { pane: Option<u64> },
+    WindowNew { session: Option<u64>, name: str, cwd: str, command: str, shell: str },
+    WindowSelect { session: Option<u64>, window: Option<u64>, index: Option<u64> },
+    WindowNext { session: Option<u64> },
+    WindowPrev { session: Option<u64> },
+    WindowClose { window: Option<u64> },
+    WindowRename { window: Option<u64>, name: str },
+    LayoutApply { path: str, session: Option<u64> },
+    NotificationList,
+    NotificationClear,
+    NotificationSend { title: str, body: str, kind: str },
+    Attach { session: str, name: str, cols: u64, rows: u64 },
+    AttachOrCreate { session: str, name: str, cols: u64, rows: u64, shell: str },
+    ServerShutdown,
+    StateSnapshot,
+}
+
+pub struct Request {
+    pub id: u64,
+    pub command: Command,
+}
+
+priv fn axis_name(axis: lugtty.model.Axis) -> str {
+    match axis {
+        lugtty.model.Axis.Columns => "columns",
+        lugtty.model.Axis.Rows => "rows",
+    }
+}
+
+priv fn parse_axis(text: str) -> lugtty.model.Axis fails { Error } {
+    if text == "columns" || text == "vertical" {
+        lugtty.model.Axis.Columns
+    } else if text == "rows" || text == "horizontal" {
+        lugtty.model.Axis.Rows
+    } else {
+        fail Error.InvalidParam("axis")
+    }
+}
+
+priv fn direction_name(direction: lugtty.model.Direction) -> str {
+    match direction {
+        lugtty.model.Direction.Left => "left",
+        lugtty.model.Direction.Right => "right",
+        lugtty.model.Direction.Up => "up",
+        lugtty.model.Direction.Down => "down",
+    }
+}
+
+priv fn parse_direction(text: str) -> lugtty.model.Direction fails { Error } {
+    if text == "left" {
+        lugtty.model.Direction.Left
+    } else if text == "right" {
+        lugtty.model.Direction.Right
+    } else if text == "up" {
+        lugtty.model.Direction.Up
+    } else if text == "down" {
+        lugtty.model.Direction.Down
+    } else {
+        fail Error.InvalidParam("direction")
+    }
+}
+
+priv fn require_params(c: std.json.Cursor) -> std.json.Cursor fails { std.json.Bad, Error } {
+    match c.get_field("params")? {
+        .Some(p) => p,
+        .None => fail Error.MissingParam("params"),
+    }
+}
+
+priv fn require_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad, Error } {
+    match c.opt_str(key)? {
+        .Some(v) => v,
+        .None => fail Error.MissingParam(key.clone()),
+    }
+}
+
+priv fn require_params_opt(c: std.json.Cursor) -> std.json.Cursor fails { std.json.Bad, Error } {
+    match c.get_field("params")? {
+        .Some(p) => p,
+        .None => fail Error.MissingParam("params"),
+    }
+}
+
+priv fn opt_params(c: std.json.Cursor) -> std.json.Cursor fails { std.json.Bad } {
+    match c.get_field("params")? {
+        .Some(p) => p,
+        .None => c,
+    }
+}
+
+priv fn require_u64(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad, Error } {
+    match c.opt_u64(key)? {
+        .Some(v) => v,
+        .None => fail Error.MissingParam(key.clone()),
+    }
+}
+
+priv fn parse_inner(line: str) -> Request fails { std.json.Bad, Error } {
+    let c = std.json.Cursor.new(line)
+    let version = require_str(c, "jsonrpc")?
+    if version != "2.0" {
+        fail Error.UnsupportedVersion
+    }
+    let id = match c.opt_u64("id")? {
+        .Some(v) => v,
+        .None => fail Error.MissingParam("id"),
+    }
+    let method = require_str(c, "method")?
+    let command = match method {
+        "session.create" => {
+            let p = require_params(c)?
+            let name = require_str(p, "name")?
+            let cwd = p.opt_str("cwd")? ?? "."
+            let shell = p.opt_str("shell")? ?? ""
+            Command.SessionCreate { name, cwd, shell }
+        }
+        "session.list" => Command.SessionList,
+        "pane.split" => {
+            let p = require_params(c)?
+            let axis_text = require_str(p, "axis")?
+            let axis = parse_axis(axis_text)?
+            let ratio = p.opt_u64("ratio")? ?? 50
+            if ratio < 1 || ratio > 99 {
+                fail Error.InvalidParam("ratio")
+            }
+            let pane = p.opt_u64("pane")?
+            let cmd = p.opt_str("command")? ?? ""
+            let shell = p.opt_str("shell")? ?? ""
+            Command.PaneSplit { pane, axis, ratio_bp: ratio * 100, command: cmd, shell }
+        }
+        "pane.focus" => {
+            let p = require_params(c)?
+            let dir_text = require_str(p, "direction")?
+            let direction = parse_direction(dir_text)?
+            Command.PaneFocus { direction }
+        }
+        "pane.close" => {
+            let p = require_params(c)?
+            let pane = p.opt_u64("pane")?
+            Command.PaneClose { pane }
+        }
+        "pane.float" => {
+            let p = require_params(c)?
+            let pane = p.opt_u64("pane")?
+            Command.PaneFloat { pane }
+        }
+        "pane.tile" | "pane.toggle-float" => {
+            let p = require_params(c)?
+            let pane = p.opt_u64("pane")?
+            Command.PaneTile { pane }
+        }
+        "pane.zoom" | "pane.fullscreen" => {
+            let p = require_params(c)?
+            let pane = p.opt_u64("pane")?
+            Command.PaneZoom { pane }
+        }
+        "pane.resize" => {
+            let p = require_params(c)?
+            let dir_text = require_str(p, "direction")?
+            let direction = parse_direction(dir_text)?
+            let step = p.opt_u64("step")? ?? 5
+            if step < 1 || step > 50 {
+                fail Error.InvalidParam("step")
+            }
+            let pane = p.opt_u64("pane")?
+            Command.PaneResize { pane, direction, step }
+        }
+        "pane.send" | "pane.send-keys" | "pane.type" | "pane.input" => {
+            let p = require_params(c)?
+            let text = require_str(p, "text")?
+            let enter = p.opt_bool("enter")? ?? false
+            let pane = p.opt_u64("pane")?
+            Command.PaneSend { pane, text, enter }
+        }
+        "pane.run" | "pane.exec" => {
+            let p = require_params(c)?
+            let command = require_str(p, "command")?
+            let pane = p.opt_u64("pane")?
+            Command.PaneRun { pane, command }
+        }
+        "pane.capture" | "pane.output" => {
+            let p = require_params(c)?
+            let scrollback = p.opt_bool("scrollback")? ?? false
+            let pane = p.opt_u64("pane")?
+            Command.PaneCapture { pane, scrollback }
+        }
+        "pane.scroll" => {
+            let p = require_params_opt(c)?
+            let direction = p.opt_str("direction")? ?? "up"
+            if direction != "up" && direction != "down" && direction != "page-up" && direction != "page-down" && direction != "top" && direction != "bottom" {
+                fail Error.InvalidParam("direction")
+            }
+            let amount = p.opt_u64("amount")? ?? 1u64
+            let pane = p.opt_u64("pane")?
+            Command.PaneScroll { pane, direction, amount }
+        }
+        "pane.search" => {
+            let p = require_params(c)?
+            let query = require_str(p, "query")?
+            let pane = p.opt_u64("pane")?
+            Command.PaneSearch { pane, query }
+        }
+        "pane.select" => {
+            let p = require_params(c)?
+            let pane = p.opt_u64("pane")?
+            let start_row = require_u64(p, "start_row")?
+            let start_col = require_u64(p, "start_col")?
+            let end_row = require_u64(p, "end_row")?
+            let end_col = require_u64(p, "end_col")?
+            let kind = p.opt_str("kind")? ?? "char"
+            if kind != "char" && kind != "word" && kind != "line" && kind != "block" {
+                fail Error.InvalidParam("kind")
+            }
+            Command.PaneSelect { pane, start_row, start_col, end_row, end_col, kind }
+        }
+        "pane.copy" => {
+            let p = opt_params(c)?
+            let pane = p.opt_u64("pane")?
+            Command.PaneCopy { pane }
+        }
+        "session.kill" | "session.close" => {
+            let p = opt_params(c)?
+            let session = p.opt_u64("session")?
+            Command.SessionKill { session }
+        }
+        "session.rename" => {
+            let p = require_params_opt(c)?
+            let name = require_str(p, "name")?
+            let session = p.opt_u64("session")?
+            Command.SessionRename { session, name }
+        }
+        "window.new" | "tab.new" | "window.create" | "tab.create" => {
+            let p = opt_params(c)?
+            let session = p.opt_u64("session")?
+            let name = p.opt_str("name")? ?? "shell"
+            let cwd = p.opt_str("cwd")? ?? ""
+            let command = p.opt_str("command")? ?? ""
+            let shell = p.opt_str("shell")? ?? ""
+            Command.WindowNew { session, name, cwd, command, shell }
+        }
+        "window.select" | "tab.select" => {
+            let p = require_params(c)?
+            let session = p.opt_u64("session")?
+            let window = p.opt_u64("window")?
+            let index = p.opt_u64("index")?
+            if window is .None && index is .None {
+                fail Error.MissingParam("window")
+            }
+            Command.WindowSelect { session, window, index }
+        }
+        "window.next" | "tab.next" => {
+            let p = opt_params(c)?
+            let session = p.opt_u64("session")?
+            Command.WindowNext { session }
+        }
+        "window.prev" | "tab.prev" => {
+            let p = opt_params(c)?
+            let session = p.opt_u64("session")?
+            Command.WindowPrev { session }
+        }
+        "window.close" | "tab.close" => {
+            let p = opt_params(c)?
+            let window = p.opt_u64("window")?
+            Command.WindowClose { window }
+        }
+        "window.rename" | "tab.rename" => {
+            let p = require_params(c)?
+            let name = require_str(p, "name")?
+            let window = p.opt_u64("window")?
+            Command.WindowRename { window, name }
+        }
+        "attach" => {
+            let p = opt_params(c)?
+            let session = p.opt_str("session")? ?? ""
+            let name = p.opt_str("name")? ?? "client"
+            let cols = p.opt_u64("cols")? ?? 80
+            let rows = p.opt_u64("rows")? ?? 24
+            Command.Attach { session, name, cols, rows }
+        }
+        "session.attach-or-create" | "attach-or-create" => {
+            let p = opt_params(c)?
+            let session = p.opt_str("session")? ?? ""
+            let name = p.opt_str("name")? ?? "client"
+            let cols = p.opt_u64("cols")? ?? 80
+            let rows = p.opt_u64("rows")? ?? 24
+            let shell = p.opt_str("shell")? ?? ""
+            Command.AttachOrCreate { session, name, cols, rows, shell }
+        }
+        "layout.apply" => {
+            let p = require_params(c)?
+            let path = require_str(p, "path")?
+            let session = p.opt_u64("session")?
+            Command.LayoutApply { path, session }
+        }
+        "notifications.list" | "notification.list" => Command.NotificationList,
+        "notifications.clear" | "notification.clear" => Command.NotificationClear,
+        "notifications.send" | "notification.send" => {
+            let p = require_params(c)?
+            let title = require_str(p, "title")?
+            let body = p.opt_str("body")? ?? ""
+            let kind = p.opt_str("kind")? ?? "notice"
+            if kind != "warning" && kind != "error" && kind != "success" && kind != "notice" {
+                fail Error.InvalidParam("kind")
+            }
+            Command.NotificationSend { title, body, kind }
+        }
+        "server.shutdown" => Command.ServerShutdown,
+        "state.snapshot" => Command.StateSnapshot,
+        _ => fail Error.UnknownMethod,
+    }
+    Request { id, command }
+}
+
+pub fn decode_request(line: str) -> Request fails { Error } {
+    try {
+        parse_inner(line)?
+    } catch {
+        std.json.Bad { .. } => fail Error.BadJson,
+        err => fail err,
+    }
+}
+
+priv fn opt_pane_json(pane: Option<u64>) -> str {
+    match pane {
+        .Some(id) => "\"pane\":${id}",
+        .None => "",
+    }
+}
+
+pub fn encode_request(id: u64, move command: Command) -> str {
+    match command {
+        Command.SessionCreate { name, cwd, shell } => {
+            let extra = if shell.len() > 0 {
+                ",\"shell\":${std.json.encode(shell)}"
+            } else {
+                ""
+            }
+            let params = "{\"name\":${std.json.encode(name)},\"cwd\":${std.json.encode(cwd)}${extra}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session.create\",\"params\":${params}}"
+        }
+        Command.SessionList => "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session.list\",\"params\":{}}",
+        Command.PaneSplit { pane, axis, ratio_bp, command: cmd, shell } => {
+            let ratio = ratio_bp / 100
+            let parts = Vec.new<str>()
+            parts.push("{\"axis\":${std.json.encode(axis_name(axis))}")
+            parts.push(",\"ratio\":${ratio}")
+            if pane is .Some(p) {
+                parts.push(",\"pane\":${p}")
+            }
+            if cmd.len() > 0 {
+                parts.push(",\"command\":${std.json.encode(cmd)}")
+            }
+            if shell.len() > 0 {
+                parts.push(",\"shell\":${std.json.encode(shell)}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.split\",\"params\":${params}}"
+        }
+        Command.PaneFocus { direction } => {
+            let params = "{\"direction\":${std.json.encode(direction_name(direction))}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.focus\",\"params\":${params}}"
+        }
+        Command.PaneClose { pane } => {
+            let params = "{${opt_pane_json(pane)}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.close\",\"params\":${params}}"
+        }
+        Command.PaneFloat { pane } => {
+            let params = "{${opt_pane_json(pane)}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.float\",\"params\":${params}}"
+        }
+        Command.PaneTile { pane } => {
+            let params = "{${opt_pane_json(pane)}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.tile\",\"params\":${params}}"
+        }
+        Command.PaneZoom { pane } => {
+            let params = "{${opt_pane_json(pane)}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.zoom\",\"params\":${params}}"
+        }
+        Command.PaneResize { pane, direction, step } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"direction\":${std.json.encode(direction_name(direction))}")
+            parts.push(",\"step\":${step}")
+            if pane is .Some(p) {
+                parts.push(",\"pane\":${p}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.resize\",\"params\":${params}}"
+        }
+        Command.PaneSend { pane, text, enter } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"text\":${std.json.encode(text)}")
+            parts.push(",\"enter\":${enter}")
+            if pane is .Some(p) {
+                parts.push(",\"pane\":${p}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.send\",\"params\":${params}}"
+        }
+        Command.PaneRun { pane, command: cmd } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"command\":${std.json.encode(cmd)}")
+            if pane is .Some(p) {
+                parts.push(",\"pane\":${p}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.run\",\"params\":${params}}"
+        }
+        Command.PaneCapture { pane, scrollback } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"scrollback\":${scrollback}")
+            if pane is .Some(p) {
+                parts.push(",\"pane\":${p}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.capture\",\"params\":${params}}"
+        }
+        Command.PaneScroll { pane, direction, amount } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"direction\":${std.json.encode(direction)}")
+            parts.push(",\"amount\":${amount}")
+            if pane is .Some(p) {
+                parts.push(",\"pane\":${p}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.scroll\",\"params\":${params}}"
+        }
+        Command.PaneSearch { pane, query } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"query\":${std.json.encode(query)}")
+            if pane is .Some(p) {
+                parts.push(",\"pane\":${p}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.search\",\"params\":${params}}"
+        }
+        Command.PaneSelect { pane, start_row, start_col, end_row, end_col, kind } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"start_row\":${start_row},\"start_col\":${start_col}")
+            parts.push(",\"end_row\":${end_row},\"end_col\":${end_col}")
+            parts.push(",\"kind\":${std.json.encode(kind)}")
+            if pane is .Some(p) {
+                parts.push(",\"pane\":${p}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.select\",\"params\":${params}}"
+        }
+        Command.PaneCopy { pane } => {
+            let params = "{${opt_pane_json(pane)}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"pane.copy\",\"params\":${params}}"
+        }
+        Command.SessionKill { session } => {
+            let parts = Vec.new<str>()
+            parts.push("{")
+            if session is .Some(s) {
+                parts.push("\"session\":${s}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session.kill\",\"params\":${params}}"
+        }
+        Command.SessionRename { session, name } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"name\":${std.json.encode(name)}")
+            if session is .Some(s) {
+                parts.push(",\"session\":${s}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session.rename\",\"params\":${params}}"
+        }
+        Command.WindowNew { session, name, cwd, command: cmd, shell } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"name\":${std.json.encode(name)}")
+            if session is .Some(s) {
+                parts.push(",\"session\":${s}")
+            }
+            if cwd.len() > 0 {
+                parts.push(",\"cwd\":${std.json.encode(cwd)}")
+            }
+            if cmd.len() > 0 {
+                parts.push(",\"command\":${std.json.encode(cmd)}")
+            }
+            if shell.len() > 0 {
+                parts.push(",\"shell\":${std.json.encode(shell)}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"window.new\",\"params\":${params}}"
+        }
+        Command.WindowSelect { session, window, index } => {
+            let parts = Vec.new<str>()
+            parts.push("{")
+            let first = true
+            if session is .Some(s) {
+                parts.push("\"session\":${s}")
+            }
+            if window is .Some(w) {
+                if !first { parts.push(",") }
+                parts.push("\"window\":${w}")
+                first = false
+            }
+            if index is .Some(i) {
+                if !first { parts.push(",") }
+                parts.push("\"index\":${i}")
+            }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"window.select\",\"params\":${params}}"
+        }
+        Command.WindowNext { session } => {
+            let parts = Vec.new<str>()
+            parts.push("{")
+            if session is .Some(s) { parts.push("\"session\":${s}") }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"window.next\",\"params\":${params}}"
+        }
+        Command.WindowPrev { session } => {
+            let parts = Vec.new<str>()
+            parts.push("{")
+            if session is .Some(s) { parts.push("\"session\":${s}") }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"window.prev\",\"params\":${params}}"
+        }
+        Command.WindowClose { window } => {
+            let parts = Vec.new<str>()
+            parts.push("{")
+            if window is .Some(w) { parts.push("\"window\":${w}") }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"window.close\",\"params\":${params}}"
+        }
+        Command.WindowRename { window, name } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"name\":${std.json.encode(name)}")
+            if window is .Some(w) { parts.push(",\"window\":${w}") }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"window.rename\",\"params\":${params}}"
+        }
+        Command.LayoutApply { path, session } => {
+            let parts = Vec.new<str>()
+            parts.push("{\"path\":${std.json.encode(path)}")
+            if session is .Some(s) { parts.push(",\"session\":${s}") }
+            parts.push("}")
+            let params = std.text.join(parts, "")
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"layout.apply\",\"params\":${params}}"
+        }
+        Command.Attach { session, name, cols, rows } => {
+            let session_json = if session.len() > 0 { "\"session\":${std.json.encode(session)}," } else { "" }
+            let params = "{${session_json}\"name\":${std.json.encode(name)},\"cols\":${cols},\"rows\":${rows}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"attach\",\"params\":${params}}"
+        }
+        Command.AttachOrCreate { session, name, cols, rows, shell } => {
+            let session_json = if session.len() > 0 { "\"session\":${std.json.encode(session)}," } else { "" }
+            let shell_json = if shell.len() > 0 { ",\"shell\":${std.json.encode(shell)}" } else { "" }
+            let params = "{${session_json}\"name\":${std.json.encode(name)},\"cols\":${cols},\"rows\":${rows}${shell_json}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session.attach-or-create\",\"params\":${params}}"
+        }
+        Command.NotificationList => "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"notifications.list\",\"params\":{}}",
+        Command.NotificationClear => "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"notifications.clear\",\"params\":{}}",
+        Command.NotificationSend { title, body, kind } => {
+            let params = "{\"title\":${std.json.encode(title)},\"body\":${std.json.encode(body)},\"kind\":${std.json.encode(kind)}}"
+            "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"notifications.send\",\"params\":${params}}"
+        },
+        Command.ServerShutdown => "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"server.shutdown\",\"params\":{}}",
+        Command.StateSnapshot => "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"state.snapshot\",\"params\":{}}",
+    }
+}
+
+pub fn encode_ok(id: u64, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result_json}}"
+}
+
+pub fn encode_error(id: u64, error: Error) -> str {
+    let code = error.code()
+    let kind = error.kind()
+    let message = error.message()
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)},\"data\":{\"kind\":${std.json.encode(kind)}}}}"
+}
+
+pub fn encode_event(seq: u64, event_type: str, data_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":${seq},\"type\":${std.json.encode(event_type)},\"data\":${data_json}}}"
+}
+
+pub const FRAME_HEADER_LEN: u64 = 9
+pub const MAX_FRAME_PAYLOAD: u64 = 16777216
+
+@derive(Copy, Eq)
+pub enum FrameKind {
+    Data,
+    Credit,
+    Close,
+    Resize,
+    Focus,
+    Facts,
+    AutomaticInput,
+}
+
+priv fn kind_tag(kind: FrameKind) -> u64 {
+    match kind {
+        FrameKind.Data => 0,
+        FrameKind.Credit => 1,
+        FrameKind.Close => 2,
+        FrameKind.Resize => 3,
+        FrameKind.Focus => 4,
+        FrameKind.Facts => 5,
+        FrameKind.AutomaticInput => 6,
+    }
+}
+
+priv fn parse_kind(tag: u64) -> FrameKind fails { Error } {
+    match tag {
+        0 => FrameKind.Data,
+        1 => FrameKind.Credit,
+        2 => FrameKind.Close,
+        3 => FrameKind.Resize,
+        4 => FrameKind.Focus,
+        5 => FrameKind.Facts,
+        6 => FrameKind.AutomaticInput,
+        _ => fail Error.UnsupportedFrameKind(tag),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FrameHeader {
+    pub channel: u64,
+    pub kind: FrameKind,
+    pub length: u64,
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255).to_u8())
+    out.push(((value / 256) & 255).to_u8())
+    out.push(((value / 65536) & 255).to_u8())
+    out.push(((value / 16777216) & 255).to_u8())
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u64 {
+    let b0 = bytes[offset].to_u64()
+    let b1 = bytes[offset + 1].to_u64()
+    let b2 = bytes[offset + 2].to_u64()
+    let b3 = bytes[offset + 3].to_u64()
+    b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+pub fn encode_header(header: FrameHeader) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    push_u32_le(mut out, header.channel)
+    out.push(kind_tag(header.kind).to_u8())
+    push_u32_le(mut out, header.length)
+    out
+}
+
+pub fn decode_header(bytes: [u8]) -> FrameHeader fails { Error } {
+    if bytes.len() < FRAME_HEADER_LEN {
+        fail Error.InvalidFrame
+    }
+    let channel = read_u32_le(bytes, 0)
+    let tag = bytes[4].to_u64()
+    let length = read_u32_le(bytes, 5)
+    if length > MAX_FRAME_PAYLOAD {
+        fail Error.FrameTooLarge
+    }
+    let kind = parse_kind(tag)?
+    FrameHeader { channel, kind, length }
+}
+
+pub struct Frame {
+    pub header: FrameHeader,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_frame(move frame: Frame) -> Vec<u8> {
+    let out = encode_header(frame.header)
+    for b in frame.payload {
+        out.push(b)
+    }
+    out
+}
+
+pub fn decode_frame(bytes: Vec<u8>) -> Frame fails { Error } {
+    let header = decode_header(bytes)?
+    let total = FRAME_HEADER_LEN + header.length
+    if bytes.len() < total {
+        fail Error.InvalidFrame
+    }
+    let payload = bytes.slice(FRAME_HEADER_LEN, total)
+    Frame { header, payload }
+}
+
+pub fn encode_resize(cols: u64, rows: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    push_u32_le(mut out, cols)
+    push_u32_le(mut out, rows)
+    out
+}

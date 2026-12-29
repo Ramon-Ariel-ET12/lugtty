@@ -1,0 +1,74 @@
+namespace lugtty.syntax_tests
+
+test "parses config nodes and nested blocks" {
+    let src = """
+// sample
+theme "lug-dark"
+mouse true
+scrollback 10000
+status {
+    position "bottom"
+    hints true
+}
+bind mode="normal" key="Alt+h" action="pane.focus-left"
+"""
+    let nodes = lugtty.syntax.parse(src)?
+    assert nodes.len() == 5
+    assert nodes[0].name == "theme"
+    assert nodes[0].arg_str(0) == .Some("lug-dark")
+    assert nodes[1].prop("mouse") == .None
+    assert nodes[3].name == "status"
+    assert nodes[3].children.len() == 2
+    assert nodes[3].children[0].arg_str(0) == .Some("bottom")
+    assert nodes[4].prop_str("mode") == .Some("normal")
+    assert nodes[4].prop_str("key") == .Some("Alt+h")
+}
+
+test "parses split layouts" {
+    let src = """
+layout "dev" {
+    window "edit" {
+        split axis="columns" ratio=62 {
+            pane title="editor" {
+                run "nvim" "."
+            }
+            pane title="shell"
+        }
+        float title="logs" width="70%" pinned=true {
+            run "tail" "-f" "app.log"
+        }
+    }
+}
+"""
+    let nodes = lugtty.syntax.parse(src)?
+    assert nodes.len() == 1
+    let layout = nodes[0]
+    assert layout.name == "layout"
+    let window = layout.children[0]
+    assert window.name == "window"
+    let split = window.children[0]
+    assert split.name == "split"
+    assert split.prop_str("axis") == .Some("columns")
+    assert split.prop_u64("ratio") == .Some(62)
+    assert split.children.len() == 2
+    assert split.children[0].children[0].arg_str(0) == .Some("nvim")
+    let log = window.children[1]
+    assert log.prop_bool("pinned") == .Some(true)
+}
+
+test "reports line errors" {
+    let bad = "theme \"oops\n"
+    let result = try {
+        let parsed = lugtty.syntax.parse(bad)?
+        parsed.len()
+    } catch {
+        lugtty.syntax.Error { line, .. } => line
+    }
+    assert result == 1
+}
+
+test "comments and braces inside strings are preserved" {
+    let src = "pane title=\"a // b\" // trailing\n"
+    let nodes = lugtty.syntax.parse(src)?
+    assert nodes[0].prop_str("title") == .Some("a // b")
+}

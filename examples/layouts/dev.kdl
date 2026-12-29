@@ -1,0 +1,26 @@
+// ~/.config/lugtty/layouts/dev.kdl
+// Declarative workspace: one editor window and one shell window.
+
+layout "dev" {
+    window "edit" {
+        split axis="columns" ratio=62 {
+            pane title="editor" cwd="." {
+                run "nvim" "."
+            }
+            split axis="rows" ratio=45 {
+                pane title="tests" cwd="." {
+                    run "cargo" "test" "--watch"
+                }
+                pane title="shell" cwd="."
+                // Per-pane shell override: shell="/usr/bin/fish"
+                // (empty/omitted uses default-shell / $SHELL)
+            }
+        }
+        float title="logs" width="70%" height="35%" x="15%" y="60%" pinned=true {
+            run "tail" "-f" "app.log"
+        }
+    }
+    window "ops" {
+        pane title="shell" cwd="."
+    }
+}

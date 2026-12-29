@@ -1,0 +1,53 @@
+namespace lugtty.clipboard
+
+// OSC 52 clipboard writer. No shelling out or platform-specific helpers are
+// needed; terminals that support OSC 52 copy the payload into the local
+// selection. `clipboard "off"` suppresses this path in the runtime.
+
+priv fn alphabet(idx: u8) -> u8 {
+    if idx < 26u8 {
+        65u8 + idx
+    } else if idx < 52u8 {
+        97u8 + (idx - 26u8)
+    } else if idx < 62u8 {
+        48u8 + (idx - 52u8)
+    } else if idx == 62u8 {
+        43u8
+    } else {
+        47u8
+    }
+}
+
+pub fn base64(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b0: u32 = bytes[i].to_u32()
+        let has1 = i + 1 < bytes.len()
+        let has2 = i + 2 < bytes.len()
+        let b1: u32 = if has1 { bytes[i + 1].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { bytes[i + 2].to_u32() } else { 0u32 }
+        let triple: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(alphabet(((triple >> 18u32) & 63u32).to_u8()))
+        out.push_byte(alphabet(((triple >> 12u32) & 63u32).to_u8()))
+        if has1 {
+            out.push_byte(alphabet(((triple >> 6u32) & 63u32).to_u8()))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(alphabet((triple & 63u32).to_u8()))
+        } else {
+            out.push_byte(61u8)
+        }
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Wraps `text` in an OSC 52 selection-clipboard sequence.
+pub fn osc52(text: str) -> str {
+    let b64 = base64(text)
+    "\u{1b}]52;c;${b64}\u{7}"
+}

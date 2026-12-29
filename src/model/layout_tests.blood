@@ -1,0 +1,147 @@
+namespace lugtty.layout_tests
+
+test "parses a multi-window layout with splits and a float" {
+    let src = """
+layout "dev" {
+    window "edit" {
+        split axis="columns" ratio=62 {
+            pane title="editor" cwd="." {
+                run "nvim" "."
+            }
+            split axis="rows" ratio=45 {
+                pane title="tests" cwd="." {
+                    run "cargo" "test" "--watch"
+                }
+                pane title="shell" cwd="."
+            }
+        }
+        float title="logs" width="70%" height="35%" x="15%" y="60%" pinned=true {
+            run "tail" "-f" "app.log"
+        }
+    }
+    window "ops" {
+        pane title="shell"
+    }
+}
+"""
+    let spec = lugtty.layout.parse(src)?
+    assert spec.name == "dev"
+    assert spec.windows.len() == 2
+    assert spec.pane_count() == 5
+    let edit_idx = spec.window("edit") ?? 9
+    assert edit_idx == 0
+    let edit = spec.windows[edit_idx]
+    assert edit.name == "edit"
+    assert edit.floats.len() == 1
+    assert edit.floats[0].pinned == true
+    assert edit.floats[0].pane.title == "logs"
+    let root_idx = edit.cell_index(edit.root) ?? 9
+    let root = edit.cells[root_idx]
+    match root.kind {
+        lugtty.layout.SpecKind.Split { axis, ratio_bp, .. } => {
+            assert axis == .Columns
+            assert ratio_bp == 6200
+        }
+        _ => assert false,
+    }
+    let ops = spec.windows[1]
+    assert ops.root != 0
+    assert ops.pane_count() == 1
+}
+
+test "resolves float placement and defaults to centered" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let pane = lugtty.layout.PaneSpec.new()
+    let f = lugtty.layout.FloatSpec {
+        pane,
+        x: .Some(lugtty.layout.Length { is_percent: true, value: 15 }),
+        y: .Some(lugtty.layout.Length { is_percent: true, value: 20 }),
+        width: lugtty.layout.Length { is_percent: true, value: 70 },
+        height: lugtty.layout.Length { is_percent: true, value: 50 },
+        modal: false,
+        pinned: false,
+    }
+    let rect = lugtty.layout.resolve_float_rect(area, f)
+    assert rect.x == 15 && rect.y == 6
+    assert rect.width == 70 && rect.height == 15
+
+    let pane2 = lugtty.layout.PaneSpec.new()
+    let centered = lugtty.layout.FloatSpec {
+        pane: pane2,
+        x: .None,
+        y: .None,
+        width: lugtty.layout.Length { is_percent: false, value: 40 },
+        height: lugtty.layout.Length { is_percent: false, value: 10 },
+        modal: false,
+        pinned: false,
+    }
+    let r2 = lugtty.layout.resolve_float_rect(area, centered)
+    assert r2.x == 30 && r2.y == 10
+}
+
+test "empty window gets a default shell pane" {
+    let spec = lugtty.layout.parse("layout \"min\" {\n window \"main\" {\n }\n}\n")?
+    assert spec.pane_count() == 1
+    let w = spec.windows[0]
+    let idx = w.cell_index(w.root) ?? 9
+    match w.cells[idx].kind {
+        lugtty.layout.SpecKind.Pane { spec } => {
+            assert spec.title == "shell"
+            assert spec.command.len() == 0
+        }
+        _ => assert false,
+    }
+}
+
+test "run-shell is explicit" {
+    let spec = lugtty.layout.parse("layout \"sh\" {\n window \"main\" {\n  pane {\n   run-shell \"make test | tee log\"\n  }\n }\n}\n")?
+    let w = spec.windows[0]
+    let idx = w.cell_index(w.root) ?? 9
+    match w.cells[idx].kind {
+        lugtty.layout.SpecKind.Pane { spec } => {
+            assert spec.shell
+            assert spec.command.len() == 1
+            assert spec.command[0] == "make test | tee log"
+        }
+        _ => assert false,
+    }
+}
+
+test "rejects two tiled roots in a window" {
+    let src = "layout \"bad\" {\n window \"main\" {\n  pane\n  pane\n }\n}\n"
+    let line = try {
+        let parsed = lugtty.layout.parse(src)?
+        parsed.windows.len()
+    } catch {
+        lugtty.layout.Error { line, .. } => line
+    }
+    assert line == 4
+}
+
+test "rejects a split without two children" {
+    let src = "layout \"bad\" {\n window \"main\" {\n  split axis=\"rows\" {\n   pane\n  }\n }\n}\n"
+    let line = try {
+        let parsed = lugtty.layout.parse(src)?
+        parsed.windows.len()
+    } catch {
+        lugtty.layout.Error { line, .. } => line
+    }
+    assert line == 3
+}
+
+test "rejects invalid axis and ratio" {
+    let bad_axis = try {
+        let parsed = lugtty.layout.parse("layout \"x\" {\n window \"w\" {\n  split axis=\"diagonal\" {\n   pane\n   pane\n  }\n }\n}\n")?
+        parsed.windows.len()
+    } catch {
+        lugtty.layout.Error { line, .. } => line
+    }
+    assert bad_axis == 3
+    let bad_ratio = try {
+        let parsed = lugtty.layout.parse("layout \"x\" {\n window \"w\" {\n  split ratio=100 {\n   pane\n   pane\n  }\n }\n}\n")?
+        parsed.windows.len()
+    } catch {
+        lugtty.layout.Error { line, .. } => line
+    }
+    assert bad_ratio == 3
+}

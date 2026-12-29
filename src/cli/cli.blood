@@ -1,0 +1,96 @@
+namespace lugtty.cli
+
+// Canonical command names and their unambiguous short aliases. Keeping this
+// table in one place makes help, dispatch and tests agree on every alias.
+pub fn canonical(name: str) -> str {
+    match name {
+        "a" => "attach-or-create",
+        "at" => "attach",
+        "n" => "new",
+        "ls" => "list",
+        "st" => "state",
+        "k" => "kill",
+        "sp" => "split",
+        "fo" => "focus",
+        "fl" => "float",
+        "ti" => "tile",
+        "zm" => "zoom",
+        "se" => "send",
+        "r" => "run",
+        "cap" => "capture",
+        "scr" => "scroll",
+        "sr" => "search",
+        "t" => "tab",
+        "cfg" => "config",
+        "lay" => "layout",
+        "nt" => "notifications",
+        "ntf" => "notify",
+        "sd" => "shutdown",
+        "v" => "version",
+        "h" => "help",
+        _ => name.clone(),
+    }
+}
+
+pub fn known(name: str) -> bool {
+    let c = canonical(name)
+    c == "attach-or-create" || c == "attach" || c == "new" || c == "list"
+        || c == "state" || c == "kill" || c == "split" || c == "focus"
+        || c == "float" || c == "tile" || c == "zoom" || c == "send"
+        || c == "run" || c == "capture" || c == "scroll" || c == "search"
+        || c == "tab" || c == "config" || c == "layout"
+        || c == "notifications" || c == "notify"
+        || c == "shutdown" || c == "version" || c == "help"
+        || c == "__server"
+}
+
+/// Extracts the error message from a JSON-RPC response line, if it is an
+/// error response. Used only internally by the CLI; responses never reach
+/// user-facing output verbatim.
+pub fn response_error(resp: str) -> Option<str> {
+    let parsed: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(resp)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    };
+    let doc = match parsed {
+        .Some(d) => d,
+        .None => return .None,
+    };
+    let root = doc.root()
+    if root.get("error") is .Some(err) {
+        if err.get("message") is .Some(msg) {
+            if msg.as_str() is .Some(text) {
+                return .Some(text.clone())
+            }
+        }
+        return .Some("The request failed.")
+    }
+    .None
+}
+
+/// Formats an internal error message as a conventional human sentence for
+/// stderr: capitalized, trimmed and terminated with a period.
+pub fn human_error_message(message: str) -> str {
+    let trimmed = std.text.trim(message)
+    if trimmed.len() == 0 {
+        return "The request failed."
+    }
+    let first = trimmed.byte(0)
+    let cap = std.bytes.Bytes.new()
+    if first >= 97u8 && first <= 122u8 {
+        cap.push_byte(first - 32u8)
+    } else {
+        cap.push_byte(first)
+    }
+    for i in 1..trimmed.len() {
+        cap.push_byte(trimmed.byte(i))
+    }
+    let text = cap.to_str() ?? trimmed
+    let last = text.byte(text.len() - 1)
+    if last == 46u8 || last == 33u8 || last == 63u8 {
+        text
+    } else {
+        "${text}."
+    }
+}

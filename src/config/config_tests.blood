@@ -1,0 +1,283 @@
+namespace lugtty.config_tests
+
+test "defaults work with no config" {
+    let cfg = lugtty.config.parse("")?
+    assert cfg.theme == "lug-dark"
+    assert cfg.leader == "Alt+Space"
+    assert cfg.tmux_prefix == "none"
+    assert cfg.mouse == true
+    assert cfg.scrollback == 10000
+    assert cfg.bindings.len() == 0
+    assert cfg.notify_enabled == true
+    assert cfg.notify_internal == true
+    assert cfg.notify_system == false
+    assert cfg.notify_completion == true
+    assert cfg.notify_min_duration == 5
+    assert cfg.notify_duration == 4
+    assert cfg.notify_history == 20
+    assert cfg.notify_position == "top-right"
+    assert cfg.leader_timeout == 1200
+    assert cfg.icons == "nerd"
+    assert cfg.git_enabled == true
+    assert cfg.git_refresh == 5
+    assert cfg.default_shell == ""
+    assert cfg.theme_settings.transparent == true
+    assert cfg.theme_settings.border_style == "rounded"
+    assert cfg.theme_settings.status_background == false
+}
+
+test "parses a full config" {
+    let src = """
+// ~/.config/lugtty/lugtty.kdl
+theme "lug-light"
+leader "C-a"
+tmux-prefix "C-b"
+mouse false
+default-shell "/bin/bash"
+scrollback 50000
+clipboard "off"
+layouts-dir "/tmp/layouts"
+status {
+    position "top"
+    hints false
+}
+bind mode="normal" key="Alt+Left" action="pane.focus-left"
+bind mode="resize" key="H" action="pane.resize-left-5"
+"""
+    let cfg = lugtty.config.parse(src)?
+    assert cfg.theme == "lug-light"
+    assert cfg.leader == "C-a"
+    assert cfg.tmux_prefix == "C-b"
+    assert cfg.mouse == false
+    assert cfg.default_shell == "/bin/bash"
+    assert cfg.scrollback == 50000
+    assert cfg.clipboard == "off"
+    assert cfg.layouts_dir == "/tmp/layouts"
+    assert cfg.status_position == "top"
+    assert cfg.bindings.len() == 2
+    assert cfg.bindings[0].mode == "normal"
+    assert cfg.bindings[0].key == "Alt+Left"
+    assert cfg.bindings[0].action == "pane.focus-left"
+}
+
+test "parses icon style and rejects invalid values" {
+    let cfg = lugtty.config.parse("icons \"ascii\"\n")?
+    assert cfg.icons == "ascii"
+    assert cfg.summary().contains("icons ascii")
+    let cfg_auto = lugtty.config.parse("icons \"auto\"\n")?
+    assert cfg_auto.icons == "auto"
+    let bad = try {
+        let p = lugtty.config.parse("icons \"emoji\"\n")?
+        let _ = p.icons
+        0u64
+    } catch {
+        lugtty.config.Error { line, message } => {
+            assert message.contains("icons must be")
+            line
+        }
+    }
+    assert bad == 1
+}
+
+test "parses transparent theme, custom colors, borders and status styling" {
+    let src = """
+theme "lug-dark" {
+    transparent false
+    background "#101820"
+    foreground "#f0f0f0"
+    surface "#1b2733"
+    muted "bright-black"
+    accent "#00ffaa"
+    accent-foreground "#000000"
+    border "ansi:240"
+    border-active "#00ffaa"
+    border-style "heavy"
+    status-background true
+    status-foreground "#eeeeee"
+    status-accent "#00ffaa"
+}
+status {
+    background true
+    foreground "#abcdef"
+    accent "#123456"
+}
+default-shell "/bin/zsh"
+"""
+    let cfg = lugtty.config.parse(src)?
+    assert cfg.theme == "lug-dark"
+    assert cfg.theme_settings.transparent == false
+    assert cfg.theme_settings.background == "#101820"
+    assert cfg.theme_settings.foreground == "#f0f0f0"
+    assert cfg.theme_settings.surface == "#1b2733"
+    assert cfg.theme_settings.muted == "bright-black"
+    assert cfg.theme_settings.accent == "#00ffaa"
+    assert cfg.theme_settings.accent_foreground == "#000000"
+    assert cfg.theme_settings.border == "ansi:240"
+    assert cfg.theme_settings.border_active == "#00ffaa"
+    assert cfg.theme_settings.border_style == "heavy"
+    assert cfg.theme_settings.status_background == true
+    assert cfg.theme_settings.status_foreground == "#abcdef"
+    assert cfg.theme_settings.status_accent == "#123456"
+    assert cfg.default_shell == "/bin/zsh"
+    assert cfg.summary().contains("theme.transparent false")
+    assert cfg.summary().contains("theme.border-style heavy")
+}
+
+test "rejects invalid theme color and border style with line numbers" {
+    let bad_color = try {
+        let parsed = lugtty.config.parse("theme \"lug-dark\" {\n    accent \"not-a-color\"\n}\n")?
+        parsed.scrollback
+    } catch {
+        lugtty.config.Error { line, message } => {
+            assert message.contains("invalid color")
+            line
+        }
+    }
+    assert bad_color == 2
+    let bad_border = try {
+        let parsed = lugtty.config.parse("theme \"lug-dark\" {\n    border-style \"zigzag\"\n}\n")?
+        parsed.scrollback
+    } catch {
+        lugtty.config.Error { line, message } => {
+            assert message.contains("border-style")
+            line
+        }
+    }
+    assert bad_border == 2
+}
+
+test "accepts inline status attributes and notification settings" {
+    let cfg = lugtty.config.parse("""
+status position="top" hints=false
+notify {
+    enabled true
+    internal false
+    system true
+    completion false
+    min-duration 9
+    duration 3
+    history 12
+}
+""")?
+    assert cfg.status_position == "top"
+    assert cfg.notify_enabled == true
+    assert cfg.notify_internal == false
+    assert cfg.notify_system == true
+    assert cfg.notify_completion == false
+    assert cfg.notify_min_duration == 9
+    assert cfg.notify_duration == 3
+    assert cfg.notify_history == 12
+    assert cfg.summary().contains("notify.system true")
+    assert cfg.summary().contains("notify.min-duration 9s")
+}
+
+test "rejects invalid notification settings" {
+    let bad = try {
+        let parsed = lugtty.config.parse("notify {\n    history 0\n}\n")?
+        parsed.notify_history
+    } catch {
+        lugtty.config.Error { line, message } => {
+            assert message.contains("notify history")
+            line
+        }
+    }
+    assert bad == 2
+}
+
+test "reports unknown node with line" {
+    let result = try {
+        let parsed = lugtty.config.parse("theme \"auto\"\nnot-a-setting true\n")?
+        parsed.scrollback
+    } catch {
+        lugtty.config.Error { line, message } => {
+            assert message.contains("unknown config node")
+            line
+        }
+    }
+    assert result == 2
+}
+
+test "rejects invalid theme" {
+    let result = try {
+        let parsed = lugtty.config.parse("theme \"neon\"\n")?
+        parsed.scrollback
+    } catch {
+        lugtty.config.Error { line, .. } => line
+    }
+    assert result == 1
+}
+
+test "rejects invalid binding mode" {
+    let result = try {
+        let parsed = lugtty.config.parse("bind mode=\"chaos\" key=\"x\" action=\"pane.close\"\n")?
+        parsed.scrollback
+    } catch {
+        lugtty.config.Error { .. } => 1
+    }
+    assert result == 1
+}
+
+test "parses notification position, git settings and semantic palette" {
+    let cfg = lugtty.config.parse("""
+leader-timeout 500
+notify {
+    position "bottom-left"
+    duration 7
+}
+git {
+    enabled false
+    refresh 12
+}
+theme "lug-dark" {
+    transparent false
+    selection "#112233"
+    selection-foreground "#eeeeee"
+    card "#0a0b0c"
+    overlay "#101112"
+    menu "#131415"
+    notification "#161718"
+    search "#ffee00"
+    search-current "#ff8800"
+    status-bg "#08090a"
+}
+""")?
+    assert cfg.leader_timeout == 500
+    assert cfg.notify_position == "bottom-left"
+    assert cfg.notify_duration == 7
+    assert cfg.git_enabled == false
+    assert cfg.git_refresh == 12
+    assert cfg.theme_settings.selection == "#112233"
+    assert cfg.theme_settings.selection_foreground == "#eeeeee"
+    assert cfg.theme_settings.card == "#0a0b0c"
+    assert cfg.theme_settings.overlay == "#101112"
+    assert cfg.theme_settings.menu == "#131415"
+    assert cfg.theme_settings.notification == "#161718"
+    assert cfg.theme_settings.search == "#ffee00"
+    assert cfg.theme_settings.search_current == "#ff8800"
+    assert cfg.theme_settings.status_bg == "#08090a"
+    assert cfg.summary().contains("notify.position bottom-left")
+    assert cfg.summary().contains("git.enabled false")
+}
+
+test "rejects invalid notification position and git refresh" {
+    let bad_pos = try {
+        let parsed = lugtty.config.parse("notify {\n    position \"middle\"\n}\n")?
+        parsed.scrollback
+    } catch {
+        lugtty.config.Error { line, message } => {
+            assert message.contains("notify position")
+            line
+        }
+    }
+    assert bad_pos == 2
+    let bad_git = try {
+        let parsed = lugtty.config.parse("git {\n    refresh 0\n}\n")?
+        parsed.scrollback
+    } catch {
+        lugtty.config.Error { line, message } => {
+            assert message.contains("git refresh")
+            line
+        }
+    }
+    assert bad_git == 2
+}

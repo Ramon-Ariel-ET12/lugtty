@@ -1,0 +1,44 @@
+namespace lugtty.leader
+
+// Leader-sequence inactivity tracking. Entering leader mode does not start a
+// clock; the first successful leader action arms it, every later valid action
+// resets it, and an explicit timeout of 0 disables it. Persistent modes such
+// as Move, Resize, Scroll and Search manage their own lifecycle and never use
+// this timer.
+
+@derive(Copy)
+pub struct Timer {
+    pub deadline_ns: u64 = 0u64,
+}
+
+pub fn Timer.new() -> Timer {
+    Timer { deadline_ns: 0u64 }
+}
+
+/// Called when leader mode is entered: no deadline until an action executes.
+pub fn Timer.enter(mut t: Timer) -> Timer {
+    t.deadline_ns = 0u64
+    t
+}
+
+/// Called after a successful leader action. A timeout of 0 disables expiry;
+/// otherwise the deadline becomes `now_ns + timeout_ms`.
+pub fn Timer.after_action(mut t: Timer, now_ns: u64, timeout_ms: u64) {
+    if timeout_ms == 0u64 {
+        t.deadline_ns = 0u64
+    } else {
+        t.deadline_ns = now_ns + timeout_ms * 1_000_000u64
+    }
+}
+
+pub fn Timer.disarm(mut t: Timer) {
+    t.deadline_ns = 0u64
+}
+
+pub fn Timer.expired(t: Timer, now_ns: u64) -> bool {
+    t.deadline_ns != 0u64 && now_ns >= t.deadline_ns
+}
+
+pub fn Timer.armed(t: Timer) -> bool {
+    t.deadline_ns != 0u64
+}

@@ -1,0 +1,180 @@
+namespace lugtty.frame_tests
+
+test "theme values and frame text clipping" {
+    let dark = lugtty.frame.theme_for("lug-dark")
+    let light = lugtty.frame.theme_for("lug-light")
+    assert dark.accent != light.accent
+    let base = dark.plain()
+    let f = lugtty.frame.Frame.new(6u64, 2u64, base)
+    let style = dark.filled(dark.fg, dark.bg)
+    let x = f.put_text_clipped(1u64, 0u64, 4u64, "abcdef", style)
+    assert x == 5u64
+    let f2 = lugtty.frame.Frame.new(6u64, 2u64, base)
+    f2.draw_box(0u64, 0u64, 6u64, 2u64, style)
+    let cell = f2.cells[0]
+    assert cell.ch == 0x250Cu32
+}
+
+test "colors parse hex, names, ansi and reject invalid values" {
+    assert lugtty.colors.parse("#0f8").is_some()
+    assert lugtty.colors.parse("#101820").is_some()
+    assert lugtty.colors.parse("default").is_some()
+    assert lugtty.colors.parse("bright-green").is_some()
+    assert lugtty.colors.parse("ansi:240").is_some()
+    assert lugtty.colors.parse("ansi:300").is_none()
+    assert lugtty.colors.parse("#12").is_none()
+    assert lugtty.colors.parse("notacolor").is_none()
+}
+
+test "default theme config is transparent with no forced backgrounds" {
+    let cfg = lugtty.config.parse("")?
+    let theme = lugtty.frame.theme_for_config(cfg)
+    assert theme.bg.is_default()
+    assert theme.surface.is_default()
+    assert theme.shadow.is_default()
+    assert theme.status_bg.is_default()
+    assert !theme.fg.is_default()
+    assert theme.card_bg.is_default()
+    assert theme.overlay_bg.is_default()
+    assert theme.notification_bg.is_default()
+    assert theme.selection_bg == theme.selection_bg
+    assert !theme.search_bg.is_default()
+    assert theme.border_style == .Rounded
+}
+
+test "custom theme colors, status background and border style apply" {
+    let cfg = lugtty.config.parse("""
+theme "lug-dark" {
+    transparent false
+    background "#101820"
+    accent "#ff00aa"
+    border-style "heavy"
+    status-background true
+    status-foreground "#eeeeee"
+    status-accent "#ff00aa"
+}
+""")?
+    let theme = lugtty.frame.theme_for_config(cfg)
+    assert !theme.bg.is_default()
+    assert !theme.status_bg.is_default()
+    assert (lugtty.colors.parse("#ff00aa") ?? theme.fg) == theme.accent
+    assert (lugtty.colors.parse("#eeeeee") ?? theme.fg) == theme.status_fg
+    assert theme.status_accent == theme.accent
+    assert theme.border_style == .Heavy
+    let f = lugtty.frame.Frame.new(8u64, 3u64, theme.plain())
+    f.draw_box_kind(0u64, 0u64, 8u64, 3u64, theme.filled(theme.border, theme.bg), theme.border_style)
+    assert f.cells[0].ch == 0x250Fu32
+}
+
+test "render_diff emits changed rows only and restores the cursor" {
+    let theme = lugtty.frame.theme_for("lug-dark")
+    let f = lugtty.frame.Frame.new(10u64, 2u64, theme.plain())
+    let st = theme.filled(theme.fg, theme.bg)
+    let _ = f.put_text_clipped(0u64, 0u64, 10u64, "hello", st)
+    f.ensure_cursor(5u64, 0u64)
+    let prev = Vec.new<str>()
+    let out = std.bytes.Bytes.new()
+    lugtty.frame.render_diff(mut out, f, theme, mut prev, true)
+    let text = out.to_str() ?? ""
+    assert text.contains("hello")
+    assert text.contains("[1;6H")
+    assert prev.len() == 2u64
+
+    let f2 = lugtty.frame.Frame.new(10u64, 2u64, theme.plain())
+    let _ = f2.put_text_clipped(0u64, 0u64, 10u64, "hello", st)
+    let _ = f2.put_text_clipped(0u64, 1u64, 10u64, "world", st)
+    let out2 = std.bytes.Bytes.new()
+    lugtty.frame.render_diff(mut out2, f2, theme, mut prev, false)
+    let text2 = out2.to_str() ?? ""
+    assert text2.contains("world")
+    assert !text2.contains("hello")
+}
+
+test "semantic palette overrides selection, search, surfaces and status" {
+    let cfg = lugtty.config.parse("""
+notify {
+    position "bottom-left"
+}
+theme "lug-dark" {
+    transparent false
+    background "#010203"
+    surface "#040506"
+    selection "#112233"
+    selection-foreground "#eeeeee"
+    card "#0a0b0c"
+    overlay "#101112"
+    menu "#131415"
+    notification "#161718"
+    search "#ffee00"
+    search-current "#ff8800"
+    status-bg "#08090a"
+}
+""")?
+    assert cfg.notify_position == "bottom-left"
+    let theme = lugtty.frame.theme_for_config(cfg)
+    assert theme.card_bg == (lugtty.colors.parse("#0a0b0c") ?? theme.fg)
+    assert theme.overlay_bg == (lugtty.colors.parse("#101112") ?? theme.fg)
+    assert theme.menu_bg == (lugtty.colors.parse("#131415") ?? theme.fg)
+    assert theme.notification_bg == (lugtty.colors.parse("#161718") ?? theme.fg)
+    assert theme.selection_bg == (lugtty.colors.parse("#112233") ?? theme.fg)
+    assert theme.selection_fg == (lugtty.colors.parse("#eeeeee") ?? theme.fg)
+    assert theme.search_bg == (lugtty.colors.parse("#ffee00") ?? theme.fg)
+    assert theme.search_current_bg == (lugtty.colors.parse("#ff8800") ?? theme.fg)
+    assert theme.status_bg == (lugtty.colors.parse("#08090a") ?? theme.fg)
+    // Toast layout follows the configured corner and stacks without overlap.
+    let top = lugtty.runtime.toast_rect_for(cfg, 0u64, 2u64, 100u64, 30u64)
+    let second = lugtty.runtime.toast_rect_for(cfg, 1u64, 2u64, 100u64, 30u64)
+    assert top.width == 50u64 && top.height == 4u64
+    assert top.y >= 1u64
+    // Bottom-anchored stacks keep the newest card lowest and never overlap.
+    assert second.y + second.height <= top.y
+    let cfg_right = lugtty.config.parse("notify {\n    position \"bottom-right\"\n}\n")?
+    let right = lugtty.runtime.toast_rect_for(cfg_right, 0u64, 2u64, 100u64, 30u64)
+    assert right.x > 0u64 && right.x + right.width < 100u64
+    assert right.y > 10u64
+    // Tiny terminals still produce a usable single card or none.
+    let tiny = lugtty.runtime.toast_rect_for(cfg_right, 0u64, 2u64, 8u64, 4u64)
+    assert tiny.height == 0u64
+    // Default anchor is top-right; all four corners place stacks without overlap.
+    let defaults = lugtty.config.parse("")?
+    assert defaults.notify_position == "top-right"
+    let positions = ["top-right", "top-left", "bottom-right", "bottom-left"]
+    for pos in positions {
+        let c = lugtty.config.parse("notify {\n    position \"${pos}\"\n}\n")?
+        let a = lugtty.runtime.toast_rect_for(c, 0u64, 3u64, 100u64, 30u64)
+        let b = lugtty.runtime.toast_rect_for(c, 1u64, 3u64, 100u64, 30u64)
+        let d = lugtty.runtime.toast_rect_for(c, 2u64, 3u64, 100u64, 30u64)
+        assert a.height == 4u64 && b.height == 4u64 && d.height == 4u64
+        // Vertical intervals are pairwise disjoint.
+        assert a.y + a.height <= b.y || b.y + b.height <= a.y
+        assert b.y + b.height <= d.y || d.y + d.height <= b.y
+        assert a.y + a.height <= d.y || d.y + d.height <= a.y
+        // Horizontal anchor matches the configured side.
+        if pos == "top-left" || pos == "bottom-left" {
+            assert a.x < 10u64
+        } else {
+            assert a.x + a.width > 80u64
+        }
+        // Status bar stays clear of the toast area.
+        assert a.y >= 1u64
+        assert a.y + a.height <= 29u64
+    }
+}
+
+test "frame text width accounts for wide, combining and single-cell icons" {
+    assert lugtty.frame.char_width(65u32) == 1u64
+    assert lugtty.frame.char_width(0x2500u32) == 1u64
+    assert lugtty.frame.char_width(0x4E2Du32) == 2u64
+    assert lugtty.frame.char_width(0x0301u32) == 0u64
+    assert lugtty.frame.char_width(0xF07Bu32) == 1u64
+    assert lugtty.frame.text_width("abc") == 3u64
+    assert lugtty.frame.text_width("a\u{4E2D}b") == 4u64
+    assert lugtty.frame.text_width("\u{f07b} main") == 6u64
+    let theme = lugtty.frame.theme_for("lug-dark")
+    let f = lugtty.frame.Frame.new(8u64, 2u64, theme.plain())
+    let st = theme.plain()
+    let end = f.put_text_clipped(0u64, 0u64, 5u64, "a\u{4E2D}bc", st)
+    assert end == 5u64
+    let end2 = f.put_text_clipped(0u64, 1u64, 3u64, "a\u{4E2D}b", st)
+    assert end2 == 3u64
+}

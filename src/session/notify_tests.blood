@@ -1,0 +1,15 @@
+namespace lugtty.notify_tests
+
+test "notification duration and exit formatting" {
+    assert lugtty.notify.format_duration(250_000_000u64) == "250ms"
+    assert lugtty.notify.format_duration(3_250_000_000u64) == "3.2s"
+    assert lugtty.notify.format_duration(65_000_000_000u64) == "1m 05s"
+    assert lugtty.notify.format_duration(3_780_000_000_000u64) == "1h 03m"
+    assert lugtty.notify.format_exit_status(0i64) == "exit 0"
+    assert lugtty.notify.format_exit_status(7i64) == "exit 7"
+    assert lugtty.notify.format_exit_status(-9i64) == "signal 9"
+    assert lugtty.notify.kind_name(lugtty.notify.KIND_WARNING) == "warning"
+    assert lugtty.notify.kind_name(lugtty.notify.KIND_ERROR) == "error"
+    assert lugtty.notify.kind_name(lugtty.notify.KIND_SUCCESS) == "success"
+    assert lugtty.notify.kind_label(lugtty.notify.KIND_ERROR) == "ERROR"
+}

@@ -1,0 +1,1255 @@
+namespace lugtty.server
+
+// In-memory reference state machine for the lugtty core. This is the
+// transport-independent part that the real server loop will host.
+
+@derive(Eq)
+pub enum Error {
+    NoSession,
+    NoWindow,
+    PaneNotFound,
+    LastPane,
+    LastWindow,
+    NotFound,
+    InvalidName,
+    DuplicateSession(str),
+    Model(lugtty.model.Error),
+}
+
+pub fn create_floating(mut s: lugtty.model.Server, session: Option<u64>, command: str, cwd: str) -> u64 fails { Error } {
+    create_floating_shell(mut s, session, command, cwd, "")?
+}
+
+pub fn create_floating_shell(mut s: lugtty.model.Server, session: Option<u64>, command: str, cwd: str, shell: str) -> u64 fails { Error } {
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let wi = match window_index(s, s.sessions[si].active_window) {
+        .Some(i) => i,
+        .None => fail .NoWindow,
+    }
+    let pane_id = alloc_id(mut s)
+    let base_cwd = if cwd.len() > 0 { cwd.clone() } else { s.sessions[si].cwd.clone() }
+    let title = if command.len() > 0 { command.clone() } else { "float" }
+    let display_cmd = if command.len() > 0 { command.clone() } else { "sh" }
+    let pane = lugtty.model.Pane.new(pane_id, title, display_cmd)
+    let pane = pane.with_cwd(base_cwd)
+    let pane = pane.with_shell(shell)
+    if command.len() > 0 { pane.kind = .Command }
+    let rect = s.windows[wi].default_float_rect()
+    let _ = try {
+        s.windows[wi].create_floating(move pane, rect, lugtty.model.FloatOptions.new())?
+    } catch {
+        err => fail Error.Model(err),
+    }
+    s.event_seq += 1
+    pane_id
+}
+
+@derive(Copy)
+pub struct SessionCreated {
+    pub session: u64,
+    pub window: u64,
+    pub pane: u64,
+    pub display: u64,
+}
+
+@derive(Copy)
+pub struct AttachTarget {
+    pub session: u64,
+    pub window: u64,
+    pub pane: u64,
+    pub created: bool,
+}
+
+/// Session names are single-line identifiers: 1-64 printable ASCII characters
+/// with no whitespace or path separators. Validation happens before any id or
+/// model state is allocated.
+pub fn valid_session_name(name: str) -> bool {
+    let trimmed = std.text.trim(name)
+    let len = trimmed.len()
+    if len < 1u64 || len > 64u64 {
+        return false
+    }
+    for i in 0..len {
+        let b = trimmed.byte(i)
+        if b < 33u8 || b > 126u8 || b == 47u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn alloc_id(mut s: lugtty.model.Server) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+priv fn session_index(s: lugtty.model.Server, session_id: u64) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn window_index(s: lugtty.model.Server, window_id: u64) -> Option<u64> {
+    for i in 0..s.windows.len() {
+        if s.windows[i].id == window_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn session_index_by(s: lugtty.model.Server, session_id: u64) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_session_index(s: lugtty.model.Server, session: Option<u64>) -> Option<u64> {
+    if session is .Some(id) {
+        return session_index_by(s, id)
+    }
+    if s.sessions.len() == 0 {
+        return .None
+    }
+    .Some(0u64)
+}
+
+priv fn display_index(s: lugtty.model.Server, display_id: u64) -> Option<u64> {
+    for i in 0..s.displays.len() {
+        if s.displays[i].id == display_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn client_index(s: lugtty.model.Server, client_id: u64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].id == client_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn default_window_index(s: lugtty.model.Server) -> Option<u64> {
+    for session in s.sessions {
+        let wid = match window_index(s, session.active_window) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        return .Some(wid)
+    }
+    .None
+}
+
+priv fn window_of_pane(s: lugtty.model.Server, pane_id: u64) -> Option<(u64, u64)> {
+    for wi in 0..s.windows.len() {
+        let w = s.windows[wi]
+        if w.pane_index(pane_id) is .Some(pi) {
+            return .Some((wi, pi))
+        }
+    }
+    .None
+}
+
+priv fn resolve_pane(s: lugtty.model.Server, pane: Option<u64>) -> Option<(u64, u64)> {
+    if pane is .Some(pane_id) {
+        return match window_of_pane(s, pane_id) {
+            .Some((wi, pi)) => .Some((wi, pi)),
+            .None => .None,
+        }
+    }
+    let wi = match default_window_index(s) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let w = s.windows[wi]
+    if w.pane_count() == 0 {
+        return .None
+    }
+    let pane_id = if w.active_pane != 0 && w.pane_index(w.active_pane) is .Some(pi) {
+        w.active_pane
+    } else {
+        w.panes[0].id
+    }
+    match w.pane_index(pane_id) {
+        .Some(pi) => .Some((wi, pi)),
+        .None => .None,
+    }
+}
+
+pub fn create_session(mut s: lugtty.model.Server, name: str, cwd: str) -> SessionCreated fails { Error } {
+    create_session_shell(mut s, name, cwd, "")?
+}
+
+pub fn create_session_shell(mut s: lugtty.model.Server, name: str, cwd: str, shell: str) -> SessionCreated fails { Error } {
+    let trimmed = std.text.trim(name)
+    if !valid_session_name(trimmed) {
+        fail .InvalidName
+    }
+    for sess in s.sessions {
+        if sess.name == trimmed {
+            fail Error.DuplicateSession(trimmed.clone())
+        }
+    }
+    let session_id = alloc_id(mut s)
+    let window_id = alloc_id(mut s)
+    let pane_id = alloc_id(mut s)
+    let display_id = alloc_id(mut s)
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 80, height: 24 }
+    let pane = lugtty.model.Pane.new(pane_id, "shell", "sh")
+    let pane = pane.with_cwd(cwd)
+    let pane = pane.with_shell(shell)
+    let window = lugtty.model.Window.create(window_id, trimmed, move pane, area)
+    s.windows.push(move window)
+    let window_ids = Vec.new<u64>()
+    window_ids.push(window_id)
+    s.sessions.push(lugtty.model.Session {
+        id: session_id,
+        name: trimmed.clone(),
+        cwd: cwd.clone(),
+        window_ids,
+        active_window: window_id,
+    })
+    s.displays.push(lugtty.model.Display {
+        id: display_id,
+        name: "default",
+        cols: 80,
+        rows: 24,
+        session_id,
+        window_id,
+        lead_client: 0,
+    })
+    s.event_seq += 1
+    SessionCreated { session: session_id, window: window_id, pane: pane_id, display: display_id }
+}
+
+pub fn attach_client(mut s: lugtty.model.Server, name: str, session_id: u64, cols: u64, rows: u64) -> u64 fails { Error } {
+    let sidx = match session_index(s, session_id) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let display_id: u64 = 0
+    let display_i: u64 = 0
+    let found = for i in 0..s.displays.len() {
+        if s.displays[i].session_id == session_id {
+            display_id = s.displays[i].id
+            display_i = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        fail .NoSession
+    }
+    let client_id = alloc_id(mut s)
+    let view_window = s.sessions[sidx].active_window
+    s.clients.push(lugtty.model.Client {
+        id: client_id,
+        name: name.clone(),
+        session_id,
+        display_id,
+        view_window,
+        cols,
+        rows,
+        role: .Controller,
+        mode: .Normal,
+        control: false,
+        attached: true,
+    })
+    if s.displays[display_i].lead_client == 0 {
+        s.displays[display_i].lead_client = client_id
+    }
+    s.event_seq += 1
+    client_id
+}
+
+pub fn detach_client(mut s: lugtty.model.Server, client_id: u64) -> bool fails { Error } {
+    let idx = match client_index(s, client_id) {
+        .Some(i) => i,
+        .None => fail .NotFound,
+    }
+    s.clients[idx].attached = false
+    let did = s.clients[idx].display_id
+    if display_index(s, did) is .Some(di) {
+        if s.displays[di].lead_client == client_id {
+            s.displays[di].lead_client = 0
+            for c in s.clients {
+                if c.attached && c.display_id == did && c.role == .Controller {
+                    s.displays[di].lead_client = c.id
+                    break
+                }
+            }
+        }
+    }
+    s.event_seq += 1
+    true
+}
+
+pub fn split_pane(mut s: lugtty.model.Server, pane: Option<u64>, axis: lugtty.model.Axis, ratio_bp: u64, command: str) -> u64 fails { Error } {
+    split_pane_shell(mut s, pane, axis, ratio_bp, command, "")?
+}
+
+pub fn split_pane_shell(mut s: lugtty.model.Server, pane: Option<u64>, axis: lugtty.model.Axis, ratio_bp: u64, command: str, shell: str) -> u64 fails { Error } {
+    let (wi, target_idx) = match resolve_pane(s, pane) {
+        .Some(v) => v,
+        .None => fail .PaneNotFound,
+    }
+    let target_pane = s.windows[wi].panes[target_idx].id
+    let target_cwd = s.windows[wi].panes[target_idx].cwd.clone()
+    let new_id = alloc_id(mut s)
+    let title = if command.len() > 0 { command.clone() } else { "shell" }
+    let display_cmd = if command.len() > 0 { command.clone() } else { "sh" }
+    let new_pane = lugtty.model.Pane.new(new_id, title, display_cmd)
+    let new_pane = new_pane.with_cwd(target_cwd)
+    let new_pane = new_pane.with_shell(shell)
+    if command.len() > 0 {
+        new_pane.kind = .Command
+    }
+    let new_pane_id = try {
+        s.windows[wi].split_pane(target_pane, move new_pane, axis, ratio_bp)?
+    } catch {
+        err => fail Error.Model(err),
+    }
+    s.event_seq += 1
+    new_pane_id
+}
+
+pub fn focus_direction(mut s: lugtty.model.Server, direction: lugtty.model.Direction) -> u64 fails { Error } {
+    let wi = match default_window_index(s) {
+        .Some(i) => i,
+        .None => fail .NoWindow,
+    }
+    let active = s.windows[wi].focus_direction(direction)
+    if active == 0 {
+        fail .PaneNotFound
+    }
+    s.event_seq += 1
+    active
+}
+
+pub fn close_pane(mut s: lugtty.model.Server, pane: Option<u64>) -> PaneClosed fails { Error } {
+    let (wi, _pi) = match resolve_pane(s, pane) {
+        .Some(v) => v,
+        .None => fail .PaneNotFound,
+    }
+    let target = if pane is .Some(p) { p } else { s.windows[wi].active_pane }
+    let wid = s.windows[wi].id
+    let sid = session_of_window(s, wid) ?? 0u64
+    if s.windows[wi].pane_count() <= 1 {
+        let closed = try {
+            close_window(mut s, .Some(sid), .Some(wid))?
+        } catch {
+            err => fail err,
+        }
+        return PaneClosed {
+            pane: target,
+            active: 0u64,
+            window: wid,
+            panes: closed.panes,
+            window_closed: true,
+            session: sid,
+            session_closed: closed.session_closed,
+        }
+    }
+    let next = try {
+        s.windows[wi].remove_pane(target)?
+    } catch {
+        err => fail Error.Model(err),
+    }
+    let panes = Vec.new<u64>()
+    panes.push(target)
+    s.event_seq += 1
+    PaneClosed {
+        pane: target,
+        active: next,
+        window: wid,
+        panes,
+        window_closed: false,
+        session: sid,
+        session_closed: false,
+    }
+}
+
+pub fn toggle_float(mut s: lugtty.model.Server, pane: Option<u64>) -> u64 fails { Error } {
+    let (wi, _pi) = match resolve_pane(s, pane) {
+        .Some(v) => v,
+        .None => fail .PaneNotFound,
+    }
+    let target = if pane is .Some(p) { p } else { s.windows[wi].active_pane }
+    let id = try {
+        s.windows[wi].toggle_float(target)?
+    } catch {
+        err => fail Error.Model(err),
+    }
+    s.event_seq += 1
+    id
+}
+
+/// Moves the active (or explicit) pane into floating mode without creating
+/// or recreating its process. If the pane is already floating it is raised and
+/// kept as-is, making repeated `float` calls idempotent.
+pub fn float_pane(mut s: lugtty.model.Server, pane: Option<u64>) -> u64 fails { Error } {
+    let (wi, pi) = match resolve_pane(s, pane) {
+        .Some(v) => v,
+        .None => fail .PaneNotFound,
+    };
+    let id = s.windows[wi].panes[pi].id
+    if s.windows[wi].panes[pi].floating {
+        let _ = try {
+            s.windows[wi].focus_pane(id)?
+        } catch {
+            err => fail Error.Model(err),
+        };
+        s.event_seq += 1
+        return id
+    }
+    let _ = try {
+        s.windows[wi].toggle_float(id)?
+    } catch {
+        err => fail Error.Model(err),
+    };
+    s.event_seq += 1
+    id
+}
+
+/// Makes a pane tiled without changing its process or screen contents. A pane
+/// that is already tiled is left untouched.
+pub fn tile_pane(mut s: lugtty.model.Server, pane: Option<u64>) -> u64 fails { Error } {
+    let (wi, pi) = match resolve_pane(s, pane) {
+        .Some(v) => v,
+        .None => fail .PaneNotFound,
+    };
+    let target = s.windows[wi].panes[pi].id
+    if !s.windows[wi].panes[pi].floating {
+        return target
+    }
+    let id = try {
+        s.windows[wi].toggle_float(target)?
+    } catch {
+        err => fail Error.Model(err),
+    };
+    s.event_seq += 1
+    id
+}
+
+@derive(Copy)
+pub struct WindowCreated {
+    pub window: u64,
+    pub pane: u64,
+}
+
+pub struct WindowClosed {
+    pub window: u64,
+    pub active_window: u64,
+    pub panes: Vec<u64>,
+    pub session: u64,
+    pub session_closed: bool,
+}
+
+pub struct PaneClosed {
+    pub pane: u64,
+    pub active: u64,
+    pub window: u64,
+    pub panes: Vec<u64>,
+    pub window_closed: bool,
+    pub session: u64,
+    pub session_closed: bool,
+}
+
+pub struct AppliedWindow {
+    pub window: u64,
+    pub panes: Vec<u64>,
+}
+
+priv fn layout_pane(mut s: lugtty.model.Server, spec: lugtty.layout.PaneSpec, default_cwd: str) -> lugtty.model.Pane {
+    let pane_id = alloc_id(mut s)
+    let title = if spec.title.len() > 0 {
+        spec.title.clone()
+    } else if spec.command.len() > 0 {
+        spec.command[0].clone()
+    } else {
+        "shell"
+    }
+    let argv = Vec.new<str>()
+    if spec.command.len() > 0 && !spec.shell {
+        for i in 0..spec.command.len() {
+            argv.push(spec.command[i].clone())
+        }
+    }
+    let command_text = if spec.command.len() > 0 {
+        if spec.shell { spec.command[0].clone() } else { std.text.join(argv, " ") }
+    } else {
+        ""
+    }
+    let display_cmd = if command_text.len() > 0 { command_text } else { "sh" }
+    let cwd = if spec.cwd == "." || spec.cwd.len() == 0 { default_cwd.clone() } else { spec.cwd.clone() }
+    let pane = lugtty.model.Pane.new(pane_id, title, display_cmd)
+    let pane = pane.with_cwd(cwd)
+    let pane = if spec.shell_path.len() > 0 { pane.with_shell(spec.shell_path) } else { pane }
+    pane.argv = argv
+    if pane.command != "sh" {
+        pane.kind = .Command
+    }
+    pane
+}
+
+/// Builds a new tab from a declarative layout window, keeping the format's
+/// split tree and creating one model pane per pane/float node. The runtime
+/// spawns processes for the returned pane ids.
+pub fn apply_layout_window(mut s: lugtty.model.Server, session_id: u64, ws: lugtty.layout.WindowSpec) -> AppliedWindow fails { Error } {
+    let owned = ws.clone()
+    let si = match session_index(s, session_id) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    };
+    let wname = owned.name.clone()
+    let root = owned.root
+    let default_cwd = s.sessions[si].cwd.clone()
+    let area = match window_index(s, s.sessions[si].active_window) {
+        .Some(wi) => s.windows[wi].area,
+        .None => lugtty.model.Rect { x: 0, y: 0, width: 80, height: 24 },
+    }
+    let window_id = alloc_id(mut s)
+    let panes = Vec.new<lugtty.model.Pane>()
+    let cells = Vec.new<lugtty.model.LayoutCell>()
+    let pane_ids = Vec.new<u64>()
+    let max_cell_id: u64 = 0
+    for sc in owned.cells {
+        if sc.id > max_cell_id { max_cell_id = sc.id }
+        match sc.kind {
+            lugtty.layout.SpecKind.Pane { spec } => {
+                let pane = layout_pane(mut s, spec, default_cwd)
+                let pid = pane.id
+                pane_ids.push(pid)
+                panes.push(move pane)
+                cells.push(lugtty.model.LayoutCell { id: sc.id, kind: .Pane { pane: pid }, parent: sc.parent, rect: lugtty.model.Rect.empty() })
+            }
+            lugtty.layout.SpecKind.Split { axis, ratio_bp, first, second } => {
+                cells.push(lugtty.model.LayoutCell { id: sc.id, kind: .Split { axis, ratio_bp, first, second }, parent: sc.parent, rect: lugtty.model.Rect.empty() })
+            }
+        }
+    }
+    let active_pane: u64 = if pane_ids.len() > 0 { pane_ids[0] } else { 0 }
+    let modal_pane: u64 = 0
+    let z: u64 = 0
+    for f in owned.floats {
+        let pane = layout_pane(mut s, f.pane, default_cwd)
+        let pid = pane.id
+        z += 1
+        let rect = lugtty.layout.resolve_float_rect(area, f)
+        let is_modal = f.modal
+        let is_pinned = f.pinned
+        let framed = lugtty.model.Pane {
+            floating: true,
+            modal: is_modal,
+            pinned: is_pinned,
+            float_rect: rect,
+            z_index: z,
+            ..pane
+        }
+        if is_modal && modal_pane == 0 { modal_pane = pid }
+        pane_ids.push(pid)
+        panes.push(move framed)
+    }
+    let w = lugtty.model.Window {
+        id: window_id,
+        name: wname,
+        panes,
+        cells,
+        root,
+        active_pane,
+        zoomed: false,
+        modal_pane,
+        area,
+        next_cell_id: max_cell_id + 1,
+    }
+    w.relayout(area)
+    s.windows.push(move w)
+    s.sessions[si].window_ids.push(window_id)
+    s.sessions[si].active_window = window_id
+    s.event_seq += 1
+    AppliedWindow { window: window_id, panes: pane_ids }
+}
+
+pub struct SessionRemoved {
+    pub session: u64,
+    pub panes: Vec<u64>,
+}
+
+pub fn resolve_pane_for_session(s: lugtty.model.Server, session: Option<u64>, pane: Option<u64>) -> Option<(u64, u64)> {
+    if pane is .Some(pid) {
+        return window_of_pane(s, pid)
+    }
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let wid = s.sessions[si].active_window
+    let wi = match window_index(s, wid) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let w = s.windows[wi]
+    if w.pane_count() == 0 {
+        return .None
+    }
+    let active = if w.active_pane != 0 && w.pane_index(w.active_pane) is .Some(pi) {
+        w.active_pane
+    } else {
+        w.panes[0].id
+    }
+    match w.pane_index(active) {
+        .Some(pi) => .Some((wi, pi)),
+        .None => .None,
+    }
+}
+
+pub fn create_window(mut s: lugtty.model.Server, session: Option<u64>, name: str, cwd: str, command: str) -> WindowCreated fails { Error } {
+    create_window_shell(mut s, session, name, cwd, command, "")?
+}
+
+pub fn create_window_shell(mut s: lugtty.model.Server, session: Option<u64>, name: str, cwd: str, command: str, shell: str) -> WindowCreated fails { Error } {
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let session_id = s.sessions[si].id
+    let base_cwd = if cwd.len() > 0 { cwd.clone() } else { s.sessions[si].cwd.clone() }
+    let area = match window_index(s, s.sessions[si].active_window) {
+        .Some(wi) => s.windows[wi].area,
+        .None => lugtty.model.Rect { x: 0, y: 0, width: 80, height: 24 },
+    }
+    let window_id = alloc_id(mut s)
+    let pane_id = alloc_id(mut s)
+    let title = if name.len() > 0 { name.clone() } else if command.len() > 0 { command.clone() } else { "shell" }
+    let display_cmd = if command.len() > 0 { command.clone() } else { "sh" }
+    let new_pane = lugtty.model.Pane.new(pane_id, title, display_cmd)
+    let new_pane = new_pane.with_cwd(base_cwd)
+    let new_pane = new_pane.with_shell(shell)
+    if command.len() > 0 {
+        new_pane.kind = .Command
+    }
+    let window = lugtty.model.Window.create(window_id, title, move new_pane, area)
+    s.windows.push(move window)
+    s.sessions[si].window_ids.push(window_id)
+    s.sessions[si].active_window = window_id
+    s.event_seq += 1
+    let _ = session_id
+    WindowCreated { window: window_id, pane: pane_id }
+}
+
+pub fn select_window(mut s: lugtty.model.Server, session: Option<u64>, window: Option<u64>, index: Option<u64>) -> u64 fails { Error } {
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let session_id = s.sessions[si].id
+    let target: u64 = if window is .Some(wid) {
+        if !s.sessions[si].window_ids.contains(wid) {
+            fail .NoWindow
+        }
+        wid
+    } else if index is .Some(idx) {
+        if idx < 1 || idx > s.sessions[si].window_ids.len() {
+            fail .NoWindow
+        }
+        s.sessions[si].window_ids[idx - 1]
+    } else {
+        fail .NoWindow
+    }
+    if window_index(s, target) is .None {
+        fail .NoWindow
+    }
+    s.sessions[si].active_window = target
+    s.event_seq += 1
+    let _ = session_id
+    target
+}
+
+pub fn window_step(mut s: lugtty.model.Server, session: Option<u64>, forward: bool) -> u64 fails { Error } {
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let n = s.sessions[si].window_ids.len()
+    if n == 0 {
+        fail .NoWindow
+    }
+    let cur_id = s.sessions[si].active_window
+    let cur = 0u64
+    let found = for i in 0..n {
+        if s.sessions[si].window_ids[i] == cur_id {
+            cur = i
+            break true
+        }
+    } else { false }
+    let next = if !found {
+        0
+    } else if forward {
+        (cur + 1) % n
+    } else {
+        (cur + n - 1) % n
+    }
+    let id = s.sessions[si].window_ids[next]
+    s.sessions[si].active_window = id
+    s.event_seq += 1
+    id
+}
+
+priv fn session_of_window(s: lugtty.model.Server, window_id: u64) -> Option<u64> {
+    for si in 0..s.sessions.len() {
+        if s.sessions[si].window_ids.contains(window_id) {
+            return .Some(s.sessions[si].id)
+        }
+    }
+    .None
+}
+
+pub fn close_window(mut s: lugtty.model.Server, session: Option<u64>, window: Option<u64>) -> WindowClosed fails { Error } {
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let session_id = s.sessions[si].id
+    let target = if window is .Some(w) { w } else { s.sessions[si].active_window }
+    let mut_pos = 0u64
+    let found = for i in 0..s.sessions[si].window_ids.len() {
+        if s.sessions[si].window_ids[i] == target {
+            mut_pos = i
+            break true
+        }
+    } else { false }
+    if !found {
+        fail .NoWindow
+    }
+    let wi = match window_index(s, target) {
+        .Some(i) => i,
+        .None => fail .NoWindow,
+    }
+    let panes = Vec.new<u64>()
+    for p in s.windows[wi].panes {
+        panes.push(p.id)
+    }
+    if s.sessions[si].window_ids.len() <= 1 {
+        let _removed = try {
+            kill_session(mut s, .Some(session_id))?
+        } catch {
+            err => fail err,
+        }
+        return WindowClosed {
+            window: target,
+            active_window: 0u64,
+            panes,
+            session: session_id,
+            session_closed: true,
+        }
+    }
+    let _removed_window = try {
+        s.windows.remove(wi)?
+    } catch {
+        NotFound { .. } => fail .NotFound,
+    }
+    let _removed_id = try {
+        s.sessions[si].window_ids.remove(mut_pos)?
+    } catch {
+        NotFound { .. } => fail .NotFound,
+    }
+    let new_active = if s.sessions[si].active_window == target {
+        let next = if mut_pos >= s.sessions[si].window_ids.len() { mut_pos - 1 } else { mut_pos }
+        s.sessions[si].window_ids[next]
+    } else {
+        s.sessions[si].active_window
+    }
+    s.sessions[si].active_window = new_active
+    s.event_seq += 1
+    WindowClosed {
+        window: target,
+        active_window: new_active,
+        panes,
+        session: session_id,
+        session_closed: false,
+    }
+}
+
+pub fn rename_window(mut s: lugtty.model.Server, window: Option<u64>, name: str) -> u64 fails { Error } {
+    let target = if window is .Some(w) { w } else {
+        let si = match find_session_index(s, .None) { .Some(i) => i, .None => fail .NoSession }
+        s.sessions[si].active_window
+    }
+    let wi = match window_index(s, target) {
+        .Some(i) => i,
+        .None => fail .NoWindow,
+    }
+    s.windows[wi].name = name.clone()
+    s.event_seq += 1
+    target
+}
+
+pub fn rename_session(mut s: lugtty.model.Server, session: Option<u64>, name: str) -> u64 fails { Error } {
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let trimmed = std.text.trim(name)
+    if !valid_session_name(trimmed) {
+        fail .InvalidName
+    }
+    for i in 0..s.sessions.len() {
+        if i != si && s.sessions[i].name == trimmed {
+            fail Error.DuplicateSession(trimmed.clone())
+        }
+    }
+    s.sessions[si].name = trimmed.clone()
+    let id = s.sessions[si].id
+    s.event_seq += 1
+    id
+}
+
+/// Resolves the session for an attach request. With `create_missing`, a
+/// missing named session is created once and returned with its initial
+/// window/pane; an empty name attaches to the first existing session or
+/// creates `main` when no session exists. Validation and duplicate checks run
+/// before any mutation, so duplicate/concurrent requests cannot corrupt state
+/// or create a second session with the same name.
+pub fn resolve_attach_target(mut s: lugtty.model.Server, session_name: str, create_missing: bool, shell: str) -> AttachTarget fails { Error } {
+    let trimmed = std.text.trim(session_name)
+    if trimmed.len() > 0 {
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].name == trimmed {
+                let sid = s.sessions[i].id
+                let wid = s.sessions[i].active_window
+                let wi = window_index(s, wid) ?? 0u64
+                let pane = if s.windows.len() > 0 && wi < s.windows.len() { s.windows[wi].active_pane } else { 0u64 };
+                return AttachTarget { session: sid, window: wid, pane, created: false }
+            }
+        }
+        let id_opt = try {
+            std.num.parse_u64(trimmed)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        };
+        if id_opt > 0u64 {
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].id == id_opt {
+                    let sid = s.sessions[i].id
+                    let wid = s.sessions[i].active_window
+                    let wi = window_index(s, wid) ?? 0u64
+                    let pane = if s.windows.len() > 0 && wi < s.windows.len() { s.windows[wi].active_pane } else { 0u64 };
+                    return AttachTarget { session: sid, window: wid, pane, created: false }
+                }
+            }
+        }
+        if !create_missing {
+            fail .NoSession
+        }
+        if !valid_session_name(trimmed) {
+            fail .InvalidName
+        }
+        let created = try { create_session_shell(mut s, trimmed, ".", shell)? } catch { err => fail err };
+        return AttachTarget { session: created.session, window: created.window, pane: created.pane, created: true }
+    }
+    if s.sessions.len() > 0 {
+        let sid = s.sessions[0].id
+        let wid = s.sessions[0].active_window
+        let wi = window_index(s, wid) ?? 0u64
+        let pane = if s.windows.len() > 0 && wi < s.windows.len() { s.windows[wi].active_pane } else { 0u64 };
+        return AttachTarget { session: sid, window: wid, pane, created: false }
+    }
+    let created = try { create_session_shell(mut s, "main", ".", shell)? } catch { err => fail err };
+    AttachTarget { session: created.session, window: created.window, pane: created.pane, created: true }
+}
+
+pub fn kill_session(mut s: lugtty.model.Server, session: Option<u64>) -> SessionRemoved fails { Error } {
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let session_id = s.sessions[si].id
+    let panes = Vec.new<u64>()
+    let wids = Vec.new<u64>()
+    for wid in s.sessions[si].window_ids {
+        wids.push(wid)
+    }
+    for wid in wids {
+        if window_index(s, wid) is .Some(wi) {
+            for pi in 0..s.windows[wi].panes.len() {
+                panes.push(s.windows[wi].panes[pi].id)
+            }
+            try {
+                let _removed_window = s.windows.remove(wi)?
+            } catch {
+                NotFound { .. } => (),
+            }
+        }
+    }
+    let di = 0u64
+    while di < s.displays.len() {
+        if s.displays[di].session_id == session_id {
+            try {
+                let _removed_display = s.displays.remove(di)?
+            } catch {
+                NotFound { .. } => (),
+            }
+        } else {
+            di += 1
+        }
+    }
+    for i in 0..s.clients.len() {
+        if s.clients[i].session_id == session_id {
+            s.clients[i].attached = false
+        }
+    }
+    let _removed = try {
+        s.sessions.remove(si)?
+    } catch {
+        NotFound { .. } => fail .NotFound,
+    }
+    s.event_seq += 1
+    SessionRemoved { session: session_id, panes }
+}
+
+pub fn resize_pane(mut s: lugtty.model.Server, pane: Option<u64>, dir: lugtty.model.Direction, step: u64) -> bool fails { Error } {
+    let (wi, _pi) = match resolve_pane(s, pane) {
+        .Some(v) => v,
+        .None => fail .PaneNotFound,
+    }
+    let target = if pane is .Some(p) { p } else { s.windows[wi].active_pane }
+    let changed = s.windows[wi].resize_active(dir, step)
+    if changed {
+        s.event_seq += 1
+    }
+    let _ = target
+    changed
+}
+
+pub fn toggle_zoom(mut s: lugtty.model.Server, pane: Option<u64>) -> bool fails { Error } {
+    let (wi, pi) = match resolve_pane(s, pane) {
+        .Some(v) => v,
+        .None => fail .PaneNotFound,
+    }
+    if pane is .Some(p) {
+        let _ = try {
+            s.windows[wi].focus_pane(p)?
+        } catch {
+            err => fail Error.Model(err),
+        }
+    }
+    let _ = pi
+    let zoomed = try {
+        s.windows[wi].zoom_toggle()?
+    } catch {
+        err => fail Error.Model(err),
+    }
+    s.event_seq += 1
+    zoomed
+}
+
+pub fn focus_next_pane(mut s: lugtty.model.Server, session: Option<u64>, forward: bool) -> u64 fails { Error } {
+    let si = match find_session_index(s, session) {
+        .Some(i) => i,
+        .None => fail .NoSession,
+    }
+    let wi = match window_index(s, s.sessions[si].active_window) {
+        .Some(i) => i,
+        .None => fail .NoWindow,
+    }
+    let active = if forward { s.windows[wi].focus_next() } else { s.windows[wi].focus_prev() }
+    if active == 0 {
+        fail .PaneNotFound
+    }
+    s.event_seq += 1
+    active
+}
+
+pub fn mark_pane_exit(mut s: lugtty.model.Server, pane_id: u64, status: i64) {
+    if window_of_pane(s, pane_id) is .Some((wi, pi)) {
+        s.windows[wi].panes[pi].exit_status = .Some(status)
+        s.windows[wi].panes[pi].status = if status == 0 { .Done } else { .Error }
+        s.event_seq += 1
+    }
+}
+
+priv fn join_comma(items: Vec<str>) -> str {
+    std.text.join(items, ",")
+}
+
+priv fn rect_json(r: lugtty.model.Rect) -> str {
+    "{\"x\":${r.x},\"y\":${r.y},\"width\":${r.width},\"height\":${r.height}}"
+}
+
+priv fn pane_json(w: lugtty.model.Window, p: lugtty.model.Pane) -> str {
+    let r = w.pane_rect(p.id) ?? lugtty.model.Rect.empty()
+    let parts = Vec.new<str>()
+    parts.push("{\"id\":${p.id}")
+    parts.push(",\"title\":${std.json.encode(p.title.clone())}")
+    parts.push(",\"command\":${std.json.encode(p.command.clone())}")
+    parts.push(",\"shell\":${std.json.encode(p.shell.clone())}")
+    parts.push(",\"floating\":${p.floating}")
+    parts.push(",\"hidden\":${p.hidden}")
+    parts.push(",\"modal\":${p.modal}")
+    parts.push(",\"pinned\":${p.pinned}")
+    parts.push(",\"z\":${p.z_index}")
+    parts.push(",\"active\":${p.id == w.active_pane}")
+    parts.push(",\"rect\":${rect_json(r)}}")
+    std.text.join(parts, "")
+}
+
+priv fn window_json(w: lugtty.model.Window) -> str {
+    let panes = Vec.new<str>()
+    for p in w.panes {
+        panes.push(pane_json(w, p))
+    }
+    let parts = Vec.new<str>()
+    parts.push("{\"id\":${w.id}")
+    parts.push(",\"name\":${std.json.encode(w.name.clone())}")
+    parts.push(",\"active_pane\":${w.active_pane}")
+    parts.push(",\"zoomed\":${w.zoomed}")
+    parts.push(",\"modal_pane\":${w.modal_pane}")
+    parts.push(",\"panes\":[${join_comma(panes)}]}")
+    std.text.join(parts, "")
+}
+
+priv fn window_by_id(s: lugtty.model.Server, window_id: u64) -> Option<str> {
+    for i in 0..s.windows.len() {
+        if s.windows[i].id == window_id {
+            return .Some(window_json(s.windows[i]))
+        }
+    }
+    .None
+}
+
+pub fn state_json(s: lugtty.model.Server) -> str {
+    let sessions = Vec.new<str>()
+    for sess in s.sessions {
+        let windows = Vec.new<str>()
+        for wid in sess.window_ids {
+            if window_by_id(s, wid) is .Some(json) {
+                windows.push(json)
+            }
+        }
+        let parts = Vec.new<str>()
+        parts.push("{\"id\":${sess.id}")
+        parts.push(",\"name\":${std.json.encode(sess.name.clone())}")
+        parts.push(",\"cwd\":${std.json.encode(sess.cwd.clone())}")
+        parts.push(",\"active_window\":${sess.active_window}")
+        parts.push(",\"windows\":[${join_comma(windows)}]}")
+        sessions.push(std.text.join(parts, ""))
+    }
+    let clients = Vec.new<str>()
+    for c in s.clients {
+        if !c.attached {
+            continue
+        }
+        let parts = Vec.new<str>()
+        parts.push("{\"id\":${c.id}")
+        parts.push(",\"name\":${std.json.encode(c.name.clone())}")
+        parts.push(",\"session\":${c.session_id}")
+        parts.push(",\"display\":${c.display_id}")
+        parts.push(",\"cols\":${c.cols}")
+        parts.push(",\"rows\":${c.rows}")
+        parts.push(",\"attached\":${c.attached}}")
+        clients.push(std.text.join(parts, ""))
+    }
+    let parts = Vec.new<str>()
+    parts.push("{\"seq\":${s.event_seq}")
+    parts.push(",\"sessions\":[${join_comma(sessions)}]")
+    parts.push(",\"clients\":[${join_comma(clients)}]}")
+    std.text.join(parts, "")
+}
+
+pub fn session_list_json(s: lugtty.model.Server) -> str {
+    let sessions = Vec.new<str>()
+    for sess in s.sessions {
+        let parts = Vec.new<str>()
+        parts.push("{\"id\":${sess.id}")
+        parts.push(",\"name\":${std.json.encode(sess.name.clone())}")
+        parts.push(",\"windows\":${sess.window_ids.len()}}")
+        sessions.push(std.text.join(parts, ""))
+    }
+    "{\"sessions\":[${join_comma(sessions)}]}"
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.NoSession => "session not found",
+        Error.NoWindow => "window not found",
+        Error.PaneNotFound => "pane not found",
+        Error.LastPane => "cannot close the last pane in a window",
+        Error.LastWindow => "cannot close the last tab in a session",
+        Error.NotFound => "object not found",
+        Error.InvalidName => "session name must be 1-64 characters without spaces or '/'",
+        Error.DuplicateSession(name) => "session '$name' already exists",
+        Error.Model(model_error) => model_error.message(),
+    }
+}
+
+pub fn map_error(e: Error) -> lugtty.protocol.Error {
+    match e {
+        Error.NoSession | Error.NoWindow | Error.PaneNotFound | Error.NotFound => .NotFound,
+        Error.InvalidName => .InvalidSessionName,
+        Error.DuplicateSession(name) => .DuplicateSession(name.clone()),
+        Error.LastPane => .InvalidState,
+        Error.LastWindow => .InvalidState,
+        Error.Model(me) => {
+            match me {
+                lugtty.model.Error.LastPane => .InvalidState,
+                lugtty.model.Error.PaneNotFound => .NotFound,
+                lugtty.model.Error.RatioOutOfRange => .InvalidParam("ratio"),
+                lugtty.model.Error.ModalExists => .InvalidState,
+                _ => .InvalidParam("request"),
+            }
+        }
+    }
+}
+
+priv fn dispatch(mut s: lugtty.model.Server, action: lugtty.protocol.Command) -> str fails { lugtty.protocol.Error } {
+    match action {
+        lugtty.protocol.Command.SessionCreate { name, cwd, shell } => {
+            let created = try { create_session_shell(mut s, name, cwd, shell)? } catch { err => fail map_error(err) }
+            "{\"session\":${created.session},\"window\":${created.window},\"pane\":${created.pane},\"display\":${created.display}}"
+        }
+        lugtty.protocol.Command.SessionList => session_list_json(s),
+        lugtty.protocol.Command.StateSnapshot => state_json(s),
+        lugtty.protocol.Command.SessionKill { session } => {
+            let removed = try { kill_session(mut s, session)? } catch { err => fail map_error(err) }
+            "{\"session\":${removed.session}}"
+        }
+        lugtty.protocol.Command.SessionRename { session, name } => {
+            let id = try { rename_session(mut s, session, name)? } catch { err => fail map_error(err) }
+            "{\"session\":${id}}"
+        }
+        lugtty.protocol.Command.PaneSplit { pane, axis, ratio_bp, command: run_command, shell } => {
+            let new_id = try {
+                split_pane_shell(mut s, pane, axis, ratio_bp, run_command, shell)?
+            } catch {
+                err => fail map_error(err),
+            }
+            "{\"pane\":${new_id}}"
+        }
+        lugtty.protocol.Command.PaneFocus { direction } => {
+            let active = try {
+                focus_direction(mut s, direction)?
+            } catch {
+                err => fail map_error(err),
+            }
+            "{\"pane\":${active}}"
+        }
+        lugtty.protocol.Command.PaneClose { pane } => {
+            let closed = try {
+                close_pane(mut s, pane)?
+            } catch {
+                err => fail map_error(err),
+            }
+            "{\"pane\":${closed.pane},\"active\":${closed.active},\"closed_tab\":${closed.window_closed},\"closed_session\":${closed.session_closed}}"
+        }
+        lugtty.protocol.Command.PaneFloat { pane } => {
+            let pane_id = try {
+                float_pane(mut s, pane)?
+            } catch {
+                err => fail map_error(err),
+            }
+            let floating = match window_of_pane(s, pane_id) {
+                .Some((wi, pi)) => s.windows[wi].panes[pi].floating,
+                .None => false,
+            };
+            "{\"pane\":${pane_id},\"floating\":${floating}}"
+        }
+        lugtty.protocol.Command.PaneTile { pane } => {
+            let pane_id = try {
+                tile_pane(mut s, pane)?
+            } catch {
+                err => fail map_error(err),
+            }
+            "{\"pane\":${pane_id},\"floating\":false}"
+        }
+        lugtty.protocol.Command.PaneZoom { pane } => {
+            let target = match resolve_pane(s, pane) {
+                .Some(v) => s.windows[v.0].panes[v.1].id,
+                .None => fail .NotFound,
+            };
+            let zoomed = try { toggle_zoom(mut s, pane)? } catch { err => fail map_error(err) }
+            "{\"pane\":${target},\"zoomed\":${zoomed}}"
+        }
+        lugtty.protocol.Command.PaneResize { pane, direction, step } => {
+            let changed = try { resize_pane(mut s, pane, direction, step)? } catch { err => fail map_error(err) }
+            "{\"changed\":${changed}}"
+        }
+        lugtty.protocol.Command.PaneSend { .. } | lugtty.protocol.Command.PaneRun { .. } | lugtty.protocol.Command.PaneCapture { .. }
+        | lugtty.protocol.Command.PaneScroll { .. } | lugtty.protocol.Command.PaneSearch { .. }
+        | lugtty.protocol.Command.PaneSelect { .. } | lugtty.protocol.Command.PaneCopy { .. } => {
+            fail .InvalidState
+        }
+        lugtty.protocol.Command.WindowNew { session, name, cwd, command, shell } => {
+            let created = try { create_window_shell(mut s, session, name, cwd, command, shell)? } catch { err => fail map_error(err) }
+            "{\"window\":${created.window},\"pane\":${created.pane}}"
+        }
+        lugtty.protocol.Command.WindowSelect { session, window, index } => {
+            let id = try { select_window(mut s, session, window, index)? } catch { err => fail map_error(err) }
+            "{\"window\":${id}}"
+        }
+        lugtty.protocol.Command.WindowNext { session } => {
+            let id = try { window_step(mut s, session, true)? } catch { err => fail map_error(err) }
+            "{\"window\":${id}}"
+        }
+        lugtty.protocol.Command.WindowPrev { session } => {
+            let id = try { window_step(mut s, session, false)? } catch { err => fail map_error(err) }
+            "{\"window\":${id}}"
+        }
+        lugtty.protocol.Command.WindowClose { window } => {
+            let closed = try { close_window(mut s, .None, window)? } catch { err => fail map_error(err) }
+            "{\"window\":${closed.window},\"active_window\":${closed.active_window},\"closed_panes\":${closed.panes.len()},\"closed_session\":${closed.session_closed}}"
+        }
+        lugtty.protocol.Command.WindowRename { window, name } => {
+            let id = try { rename_window(mut s, window, name)? } catch { err => fail map_error(err) }
+            "{\"window\":${id}}"
+        }
+        lugtty.protocol.Command.NotificationList => "{\"notifications\":[],\"unread\":0}",
+        lugtty.protocol.Command.NotificationClear => "{\"cleared\":true}",
+        lugtty.protocol.Command.NotificationSend { .. } => fail .InvalidState,
+        lugtty.protocol.Command.Attach { .. } | lugtty.protocol.Command.AttachOrCreate { .. } => fail .InvalidState,
+        lugtty.protocol.Command.LayoutApply { .. } => fail .InvalidState,
+        lugtty.protocol.Command.ServerShutdown => fail .InvalidState,
+    }
+}
+
+priv fn request_id(line: str) -> u64 {
+    let c = std.json.Cursor.new(line)
+    let maybe = try {
+        c.opt_u64("id")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match maybe {
+        .Some(id) => id,
+        .None => 0,
+    }
+}
+
+pub fn handle_line(mut s: lugtty.model.Server, line: str) -> str {
+    let req = try {
+        lugtty.protocol.decode_request(line)?
+    } catch {
+        err => return lugtty.protocol.encode_error(request_id(line), err),
+    }
+    let id = req.id
+    let result = try {
+        dispatch(mut s, req.command)?
+    } catch {
+        err => return lugtty.protocol.encode_error(id, err),
+    }
+    lugtty.protocol.encode_ok(id, result)
+}

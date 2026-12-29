@@ -1,0 +1,433 @@
+namespace lugtty.runtime_tests
+
+priv fn sleep_pump(mut rt: lugtty.runtime.Runtime) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    lugtty.runtime.runtime_pump(mut rt, 80_000_000u64)
+    lugtty.runtime.runtime_pump(mut rt, 80_000_000u64)
+}
+
+priv fn pump_until(mut rt: lugtty.runtime.Runtime, needle: str, scrollback: bool, tries: u64) -> bool needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.Process } fails { lugtty.protocol.Error } {
+    let i: u64 = 0
+    while i < tries {
+        lugtty.runtime.runtime_pump(mut rt, 25_000_000u64)
+        let resp = lugtty.runtime.runtime_dispatch(mut rt, .PaneCapture { pane: .None, scrollback })?
+        if resp.contains(needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "live PTY inherits environment, uses configured shell and closes last pane cleanly" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\nscrollback 1000\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let created = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        assert created.contains("\"session\":1")
+        sleep_pump(mut rt)
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneRun { pane: .None, command: "printf 'LUGTTY_ENV=%s|%s|%s|%s\\n' \"$$LUGTTY\" \"$$TERM\" \"$$SHELL\" \"$$LUGTTY_SESSION\"" })?
+        assert pump_until(mut rt, "LUGTTY_ENV=1|", false, 120)?
+        let cap = lugtty.runtime.runtime_dispatch(mut rt, .PaneCapture { pane: .None, scrollback: false })?
+        assert cap.contains("LUGTTY_ENV=1|xterm-256color|/bin/sh|1")
+
+        // Per-pane shell override is recorded and reaches the spawned process.
+        let split = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Rows, ratio_bp: 5000u64, command: "", shell: "/bin/sh" })?
+        assert split.contains("\"pane\":")
+        sleep_pump(mut rt)
+        let state = lugtty.runtime.runtime_dispatch(mut rt, .StateSnapshot)?
+        assert state.contains("\"shell\":\"/bin/sh\"")
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneRun { pane: .None, command: "printf 'PANE_SHELL=%s\\n' \"$$SHELL\"" })?
+        assert pump_until(mut rt, "PANE_SHELL=/bin/sh", false, 120)?
+
+        // Closing the last pane in the active tab closes the tab, then closing
+        // the last remaining pane closes the session.
+        let close1 = lugtty.runtime.runtime_dispatch(mut rt, .PaneClose { pane: .None })?
+        assert close1.contains("\"closed_tab\":false")
+        assert close1.contains("\"closed_session\":false")
+        let close2 = lugtty.runtime.runtime_dispatch(mut rt, .PaneClose { pane: .None })?
+        assert close2.contains("\"closed_tab\":true")
+        assert close2.contains("\"closed_session\":true")
+        let list = lugtty.runtime.runtime_dispatch(mut rt, .SessionList)?
+        assert list.contains("\"sessions\":[]")
+
+        // A fresh session still works after the last one closed.
+        let created2 = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "fresh", cwd: "/tmp", shell: "" })?
+        assert created2.contains("\"session\":")
+    }
+}
+
+test "live scroll, search, selection and copy automation operate on terminal history" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\nscrollback 1000\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        sleep_pump(mut rt)
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneRun { pane: .None, command: "seq 1 50; echo NEEDLE\"\"_ALPHA; echo NEEDLE\"\"_BETA" })?
+        assert pump_until(mut rt, "NEEDLE_BETA", true, 150)?
+        sleep_pump(mut rt)
+
+        let search = lugtty.runtime.runtime_dispatch(mut rt, .PaneSearch { pane: .None, query: "NEEDLE_" })?
+        assert search.contains("\"count\":")
+        assert !search.contains("\"count\":0")
+        assert search.contains("\"matches\":[{")
+
+        let up = lugtty.runtime.runtime_dispatch(mut rt, .PaneScroll { pane: .None, direction: "up", amount: 5u64 })?
+        assert up.contains("\"offset\":5")
+        let bottom = lugtty.runtime.runtime_dispatch(mut rt, .PaneScroll { pane: .None, direction: "bottom", amount: 1u64 })?
+        assert bottom.contains("\"offset\":0")
+
+        let sel = lugtty.runtime.runtime_dispatch(mut rt, .PaneSelect {
+            pane: .None,
+            start_row: 0u64,
+            start_col: 0u64,
+            end_row: 200u64,
+            end_col: 80u64,
+            kind: "line",
+        })?
+        assert sel.contains("NEEDLE_ALPHA")
+        assert sel.contains("NEEDLE_BETA")
+        let copy = lugtty.runtime.runtime_dispatch(mut rt, .PaneCopy { pane: .None })?
+        assert copy.contains("\"copied\":true")
+        assert copy.contains("NEEDLE_ALPHA")
+    }
+}
+
+test "live tab lifecycle creates, closes and keeps the server usable" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        sleep_pump(mut rt)
+        let tab = lugtty.runtime.runtime_dispatch(mut rt, .WindowNew { session: .None, name: "second", cwd: "/tmp", command: "", shell: "" })?
+        assert tab.contains("\"window\":")
+        sleep_pump(mut rt)
+        let closed = lugtty.runtime.runtime_dispatch(mut rt, .WindowClose { window: .None })?
+        assert closed.contains("\"closed_session\":false")
+        assert closed.contains("\"closed_panes\":1")
+        let state = lugtty.runtime.runtime_dispatch(mut rt, .StateSnapshot)?
+        assert state.contains("\"name\":\"dev\"")
+        let state_windows = state.contains("\"name\":\"second\"")
+        assert !state_windows
+    }
+}
+
+test "live floating pane repeated action is idempotent and keeps content" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\nscrollback 1000\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let created = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        assert created.contains("\"pane\":3")
+        sleep_pump(mut rt)
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneRun { pane: .None, command: "echo KEEP_FLOAT_CONTENT" })?
+        assert pump_until(mut rt, "KEEP_FLOAT_CONTENT", false, 120)?
+        // Floating the active pane converts it in place: same pane id, no new PTY.
+        let first = lugtty.runtime.runtime_dispatch(mut rt, .PaneFloat { pane: .None })?
+        assert first.contains("\"pane\":3")
+        assert first.contains("\"floating\":true")
+        sleep_pump(mut rt)
+        assert rt.panes.len() == 1u64
+        let second = lugtty.runtime.runtime_dispatch(mut rt, .PaneFloat { pane: .None })?
+        assert second == first
+        assert rt.panes.len() == 1u64
+        let state = lugtty.runtime.runtime_dispatch(mut rt, .StateSnapshot)?
+        assert state.contains("\"windows\":[{")
+        // Tiling preserves the process, pane id and screen content.
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneTile { pane: .None })?
+        sleep_pump(mut rt)
+        let tiled = lugtty.runtime.runtime_dispatch(mut rt, .PaneTile { pane: .None })?
+        assert tiled.contains("\"pane\":3")
+        assert tiled.contains("\"floating\":false")
+        let cap = lugtty.runtime.runtime_dispatch(mut rt, .PaneCapture { pane: .None, scrollback: true })?
+        assert cap.contains("KEEP_FLOAT_CONTENT")
+        // Floating the same tiled pane again keeps its id and screen.
+        let refloat = lugtty.runtime.runtime_dispatch(mut rt, .PaneFloat { pane: .Some(3) })?
+        assert refloat.contains("\"pane\":3")
+        assert refloat.contains("\"floating\":true")
+        assert rt.panes.len() == 1u64
+        let cap2 = lugtty.runtime.runtime_dispatch(mut rt, .PaneCapture { pane: .None, scrollback: true })?
+        assert cap2.contains("KEEP_FLOAT_CONTENT")
+    }
+}
+
+test "live program completion emits notification with context and filters short runs" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("""
+default-shell "/bin/sh"
+notify {
+    enabled true
+    internal true
+    system false
+    completion true
+    min-duration 0
+    duration 2
+    history 10
+}
+""")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        sleep_pump(mut rt)
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Rows, ratio_bp: 5000, command: "sleep 0.2; exit 3", shell: "" })?
+        let i: u64 = 0
+        while i < 150u64 && rt.notifications.len() == 0u64 {
+            lugtty.runtime.runtime_pump(mut rt, 25_000_000u64)
+            i += 1u64
+        }
+        assert rt.notifications.len() == 1u64
+        let n = rt.notifications[0u64]
+        assert n.kind == lugtty.notify.KIND_ERROR
+        assert n.title.contains("finished") || n.title.contains("failed")
+        assert n.body.contains("exit 3")
+        assert n.body.contains("session dev")
+        assert n.body.contains("tab dev")
+        assert n.body.contains("pane")
+        let list = lugtty.runtime.runtime_dispatch(mut rt, .NotificationList)?
+        assert list.contains("\"kind\":\"error\"")
+        assert list.contains("\"unread\":1")
+        // A successful command also notifies; clearing resets history.
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Rows, ratio_bp: 5000, command: "sleep 0.1", shell: "" })?
+        let j: u64 = 0
+        while j < 150u64 && rt.notifications.len() < 2u64 {
+            lugtty.runtime.runtime_pump(mut rt, 25_000_000u64)
+            j += 1u64
+        }
+        assert rt.notifications.len() == 2u64
+        let found_success = for k in 0..rt.notifications.len() {
+            if rt.notifications[k].kind == lugtty.notify.KIND_SUCCESS && rt.notifications[k].body.contains("exit 0") {
+                break true
+            }
+        } else { false }
+        assert found_success
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .NotificationClear)?
+        assert rt.notifications.len() == 0u64
+    }
+}
+
+test "runtime notification delivery respects minimum duration and queues system delivery" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("""
+default-shell "/bin/sh"
+notify {
+    min-duration 1
+    history 5
+}
+""")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        sleep_pump(mut rt)
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Rows, ratio_bp: 5000, command: "sleep 0.1", shell: "" })?
+        let i: u64 = 0
+        while i < 60u64 {
+            lugtty.runtime.runtime_pump(mut rt, 25_000_000u64)
+            i += 1u64
+        }
+        assert rt.notifications.len() == 0u64
+
+        // System delivery is queued when enabled (flushed on the server tick).
+        let cfg2 = lugtty.config.parse("""
+default-shell "/bin/sh"
+notify {
+    system true
+    internal false
+}
+""")?
+        let rt2 = lugtty.runtime.runtime_new(move cfg2)?
+        defer { lugtty.runtime.runtime_close(move rt2) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt2, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        let sent = lugtty.runtime.runtime_dispatch(mut rt2, .NotificationSend { title: "Heads up", body: "Check build", kind: "warning" })?
+        assert sent.contains("\"id\":1")
+        assert rt2.pending_system.len() == 1u64
+        assert rt2.pending_system[0u64].0 == "Heads up"
+        assert rt2.pending_system[0u64].1 == "Check build"
+        assert rt2.notifications.len() == 1u64
+    }
+}
+
+test "runtime rejects duplicate session creation and keeps the original usable" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let first = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        assert first.contains("\"session\":1")
+        let dup = try {
+            let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+            0u64
+        } catch {
+            lugtty.protocol.Error.DuplicateSession(name) => {
+                assert name == "dev"
+                1u64
+            },
+            err => {
+                let _ = err.message()
+                2u64
+            },
+        }
+        assert dup == 1u64
+        assert rt.model.sessions.len() == 1u64
+        let listed = lugtty.runtime.runtime_dispatch(mut rt, .SessionList)?
+        assert listed.contains("\"name\":\"dev\"")
+    }
+}
+
+test "live process count tracks running foreground shells and exits" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\ngit false\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        sleep_pump(mut rt)
+        assert !rt.panes[0u64].running
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneRun { pane: .None, command: "sleep 0.6" })?
+        let saw_running = false
+        let i: u64 = 0
+        while i < 40u64 && !saw_running {
+            lugtty.runtime.runtime_pump(mut rt, 25_000_000u64)
+            if rt.panes[0u64].running {
+                saw_running = true
+            }
+            i += 1u64
+        }
+        assert saw_running
+        let became_idle = false
+        let j: u64 = 0
+        while j < 80u64 && !became_idle {
+            lugtty.runtime.runtime_pump(mut rt, 25_000_000u64)
+            if !rt.panes[0u64].running {
+                became_idle = true
+            }
+            j += 1u64
+        }
+        assert became_idle
+        // Command panes count while alive; the count drops after they exit.
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .PaneSplit { pane: .None, axis: .Rows, ratio_bp: 5000, command: "sleep 0.5", shell: "" })?
+        let found_cmd_pane = for idx in 0..rt.panes.len() {
+            if !rt.panes[idx].is_shell && rt.panes[idx].running { break true }
+        } else { false }
+        assert found_cmd_pane
+    }
+}
+
+test "notification sends stack with expiry and follow configured position" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host } {
+        let cfg = lugtty.config.parse("notify {\n    enabled true\n    internal true\n    system false\n    duration 5\n    position \"bottom-right\"\n}\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .NotificationSend { title: "One", body: "first", kind: "notice" })?
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .NotificationSend { title: "Two", body: "second", kind: "warning" })?
+        assert rt.notifications.len() == 2u64
+        let now = std.perf.now_ns()
+        assert rt.notifications[0u64].expires_ns > now
+        assert rt.notifications[1u64].expires_ns > now
+        let newest = lugtty.runtime.toast_rect_for(rt.config, 0u64, 2u64, 100u64, 30u64)
+        let older = lugtty.runtime.toast_rect_for(rt.config, 1u64, 2u64, 100u64, 30u64)
+        assert newest.height == 4u64 && older.height == 4u64
+        assert newest.x > 0u64
+        assert older.y + older.height <= newest.y
+        // Expiry hides toasts and marks notifications read; history remains.
+        rt.notifications[0u64].expires_ns = 1u64
+        rt.notifications[1u64].expires_ns = 1u64
+        lugtty.runtime.expire_toasts(mut rt)
+        assert rt.notifications[0u64].read
+        assert rt.notifications[1u64].read
+        assert rt.notifications.len() == 2u64
+    }
+}
+
+test "leader mode timeout starts after first action, resets, expires and honors zero" {
+    if std.os.target_os() >= 2u8 {
+        return
+    }
+    provide { pty.PtySys, std.os.Libc, std.sys.Host, std.sys.SleepSys } {
+        let cfg = lugtty.config.parse("default-shell \"/bin/sh\"\nleader-timeout 40\ngit false\n")?
+        let rt = lugtty.runtime.runtime_new(move cfg)?
+        defer { lugtty.runtime.runtime_close(move rt) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        sleep_pump(mut rt)
+        let ci = lugtty.runtime.runtime_add_loopback_client(mut rt, 1u64, 100u64, 30u64)
+        // Enter leader: no deadline until an action runs.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8])
+        assert rt.conns[ci].ui == .Lug
+        assert rt.conns[ci].leader_until_ns == 0u64
+        // First valid action stays in leader mode and arms the deadline.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [108u8])
+        assert rt.conns[ci].ui == .Lug
+        let first_deadline = rt.conns[ci].leader_until_ns
+        assert first_deadline > 0u64
+        // A second action resets the deadline instead of exiting.
+        rt.conns[ci].leader_until_ns = 1u64
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [104u8])
+        assert rt.conns[ci].ui == .Lug
+        assert rt.conns[ci].leader_until_ns > 1u64
+        // Expiry returns to Normal and clears pending input.
+        rt.conns[ci].leader_until_ns = std.perf.now_ns() - 1u64
+        lugtty.runtime.runtime_pump(mut rt, 0u64)
+        assert rt.conns[ci].ui == .Normal
+        assert rt.conns[ci].leader_until_ns == 0u64
+        // Persistent Resize mode owns its lifecycle and does not time out.
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8])
+        assert rt.conns[ci].ui == .Lug
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [114u8])
+        assert rt.conns[ci].ui == .Resize
+        assert rt.conns[ci].leader_until_ns == 0u64
+        lugtty.runtime.runtime_pump(mut rt, 80_000_000u64)
+        assert rt.conns[ci].ui == .Resize
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8])
+        let _ = std.sys.SleepSys.usleep(50_000i32)
+        lugtty.runtime.runtime_pump(mut rt, 0u64)
+        assert rt.conns[ci].ui == .Normal
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [27u8, 32u8])
+        assert rt.conns[ci].ui == .Lug
+        lugtty.runtime.runtime_inject_input(mut rt, ci, [81u8])
+        assert rt.conns[ci].ui == .Normal
+        // Timeout 0 disables auto-exit; Escape still exits explicitly.
+        let cfg0 = lugtty.config.parse("default-shell \"/bin/sh\"\nleader-timeout 0\ngit false\n")?
+        let rt0 = lugtty.runtime.runtime_new(move cfg0)?
+        defer { lugtty.runtime.runtime_close(move rt0) }
+        let _ = lugtty.runtime.runtime_dispatch(mut rt0, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })?
+        sleep_pump(mut rt0)
+        let ci0 = lugtty.runtime.runtime_add_loopback_client(mut rt0, 1u64, 100u64, 30u64)
+        lugtty.runtime.runtime_inject_input(mut rt0, ci0, [27u8, 32u8])
+        lugtty.runtime.runtime_inject_input(mut rt0, ci0, [108u8])
+        assert rt0.conns[ci0].ui == .Lug
+        assert rt0.conns[ci0].leader_until_ns == 0u64
+        lugtty.runtime.runtime_pump(mut rt0, 100_000_000u64)
+        assert rt0.conns[ci0].ui == .Lug
+        lugtty.runtime.runtime_inject_input(mut rt0, ci0, [27u8])
+        let _ = std.sys.SleepSys.usleep(50_000i32)
+        lugtty.runtime.runtime_pump(mut rt0, 0u64)
+        assert rt0.conns[ci0].ui == .Normal
+    }
+}

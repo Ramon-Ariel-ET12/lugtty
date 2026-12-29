@@ -1,0 +1,176 @@
+namespace lugtty.icons
+
+// Centralized icon mapping. Nerd Font glyphs are single-cell BMP code points;
+// the ASCII fallback uses short textual tokens for terminals without a Nerd
+// Font. No emoji are used anywhere in the UI.
+
+@derive(Copy, Eq)
+pub enum Style {
+    Nerd,
+    Ascii,
+}
+
+pub fn resolve(setting: str) -> Style needs { std.sys.Env } {
+    let override = std.sys.Env.var("LUGTTY_ICONS") ?? ""
+    let mode = if override.len() > 0 { override.clone() } else { setting.clone() }
+    if mode == "ascii" {
+        .Ascii
+    } else if mode == "nerd" {
+        .Nerd
+    } else {
+        // Auto: Nerd Font is the default on modern terminals; LUGTTY_ICONS or
+        // the `icons "ascii"` setting provides an explicit fallback.
+        .Nerd
+    }
+}
+
+pub fn is_ascii(style: Style) -> bool {
+    style == .Ascii
+}
+
+// Mode and navigation icons
+pub fn mode_normal(s: Style) -> str {
+    if s == .Ascii { "N" } else { "\u{f120}" }
+}
+
+pub fn mode_leader(s: Style) -> str {
+    if s == .Ascii { "L" } else { "\u{f11c}" }
+}
+
+pub fn mode_resize(s: Style) -> str {
+    if s == .Ascii { "R" } else { "\u{f065}" }
+}
+
+pub fn mode_move(s: Style) -> str {
+    if s == .Ascii { "M" } else { "\u{f0b2}" }
+}
+
+pub fn mode_scroll(s: Style) -> str {
+    if s == .Ascii { "~" } else { "\u{f07d}" }
+}
+
+pub fn mode_search(s: Style) -> str {
+    if s == .Ascii { "/" } else { "\u{f002}" }
+}
+
+pub fn mode_lock(s: Style) -> str {
+    if s == .Ascii { "L" } else { "\u{f023}" }
+}
+
+pub fn mode_menu(s: Style) -> str {
+    if s == .Ascii { "m" } else { "\u{f0c9}" }
+}
+
+pub fn mode_manager(s: Style) -> str {
+    if s == .Ascii { "M" } else { "\u{f013}" }
+}
+
+pub fn mode_notifications(s: Style) -> str {
+    if s == .Ascii { "!" } else { "\u{f0f3}" }
+}
+
+pub fn mode_prompt(s: Style) -> str {
+    if s == .Ascii { ">" } else { "\u{f120}" }
+}
+
+// Entity icons
+pub fn session(s: Style) -> str {
+    if s == .Ascii { "s" } else { "\u{f07b}" }
+}
+
+pub fn tab(s: Style) -> str {
+    if s == .Ascii { "#" } else { "\u{f2d0}" }
+}
+
+pub fn pane(s: Style) -> str {
+    if s == .Ascii { ">" } else { "\u{f120}" }
+}
+
+pub fn floating(s: Style) -> str {
+    if s == .Ascii { "F" } else { "\u{f2d2}" }
+}
+
+pub fn tiled(s: Style) -> str {
+    if s == .Ascii { "T" } else { "\u{f009}" }
+}
+
+pub fn layout(s: Style) -> str {
+    if s == .Ascii { "L" } else { "\u{f0c5}" }
+}
+
+pub fn git(s: Style) -> str {
+    if s == .Ascii { "git" } else { "\u{f126}" }
+}
+
+pub fn dirty(s: Style) -> str {
+    if s == .Ascii { "*" } else { "\u{f111}" }
+}
+
+pub fn bell(s: Style) -> str {
+    if s == .Ascii { "!" } else { "\u{f0f3}" }
+}
+
+pub fn warning(s: Style) -> str {
+    if s == .Ascii { "!" } else { "\u{f071}" }
+}
+
+pub fn error(s: Style) -> str {
+    if s == .Ascii { "x" } else { "\u{f057}" }
+}
+
+pub fn success(s: Style) -> str {
+    if s == .Ascii { "+" } else { "\u{f00c}" }
+}
+
+pub fn info(s: Style) -> str {
+    if s == .Ascii { "i" } else { "\u{f05a}" }
+}
+
+pub fn process(s: Style) -> str {
+    if s == .Ascii { "*" } else { "\u{f0e7}" }
+}
+
+pub fn manager(s: Style) -> str {
+    if s == .Ascii { "M" } else { "\u{f013}" }
+}
+
+// Action icons
+pub fn new_item(s: Style) -> str {
+    if s == .Ascii { "+" } else { "\u{f067}" }
+}
+
+pub fn close(s: Style) -> str {
+    if s == .Ascii { "x" } else { "\u{f00d}" }
+}
+
+pub fn rename(s: Style) -> str {
+    if s == .Ascii { "r" } else { "\u{f040}" }
+}
+
+pub fn detach(s: Style) -> str {
+    if s == .Ascii { "^" } else { "\u{f08b}" }
+}
+
+pub fn split_columns(s: Style) -> str {
+    if s == .Ascii { "|" } else { "\u{f0db}" }
+}
+
+pub fn split_rows(s: Style) -> str {
+    if s == .Ascii { "-" } else { "\u{f07d}" }
+}
+
+pub fn pin(s: Style) -> str {
+    if s == .Ascii { "P" } else { "\u{f08d}" }
+}
+
+pub fn hide(s: Style) -> str {
+    if s == .Ascii { "H" } else { "\u{f070}" }
+}
+
+pub fn zoom(s: Style) -> str {
+    if s == .Ascii { "Z" } else { "\u{f065}" }
+}
+
+pub fn selection_arrow(s: Style) -> str {
+    if s == .Ascii { ">" } else { "\u{f0da}" }
+}

@@ -1,0 +1,118 @@
+namespace lugtty.notify
+
+// Small notification model and native OS delivery helper. Internal delivery
+// is drawn by the runtime compositor; this module owns formatting and the
+// best-effort system notifier used on Linux (notify-send) and macOS (osascript).
+
+pub const KIND_WARNING: u8 = 1u8;
+pub const KIND_ERROR: u8 = 2u8;
+pub const KIND_SUCCESS: u8 = 3u8;
+
+pub struct Notification {
+    pub id: u64,
+    pub kind: u8,
+    pub title: str,
+    pub body: str,
+    pub created_ns: u64,
+    pub read: bool,
+    pub dedupe_key: str,
+    pub expires_ns: u64 = 0u64,
+}
+
+pub fn kind_name(kind: u8) -> str {
+    if kind == KIND_WARNING {
+        "warning"
+    } else if kind == KIND_ERROR {
+        "error"
+    } else if kind == KIND_SUCCESS {
+        "success"
+    } else {
+        "notice"
+    }
+}
+
+pub fn kind_label(kind: u8) -> str {
+    if kind == KIND_WARNING {
+        "WARN"
+    } else if kind == KIND_ERROR {
+        "ERROR"
+    } else if kind == KIND_SUCCESS {
+        "DONE"
+    } else {
+        "INFO"
+    }
+}
+
+/// Formats a nanosecond duration compactly for notifications and status
+/// output: `350ms`, `3.2s`, `1m 05s`, `1h 02m`.
+pub fn format_duration(ns: u64) -> str {
+    if ns < 1_000_000_000u64 {
+        let ms = ns / 1_000_000u64
+        return "${ms}ms"
+    }
+    let total_secs = ns / 1_000_000_000u64
+    if total_secs < 60u64 {
+        let tenths = (ns % 1_000_000_000u64) / 100_000_000u64
+        return "${total_secs}.${tenths}s"
+    }
+    if total_secs < 3600u64 {
+        let mins = total_secs / 60u64
+        let secs = total_secs % 60u64
+        let pad = if secs < 10u64 { "0" } else { "" }
+        return "${mins}m ${pad}${secs}s"
+    }
+    let hours = total_secs / 3600u64
+    let mins = (total_secs % 3600u64) / 60u64
+    let pad = if mins < 10u64 { "0" } else { "" }
+    "${hours}h ${pad}${mins}m"
+}
+
+/// Formats a process exit code as tracked by the runtime: non-negative values
+/// are normal exit statuses, negative values encode terminating signals.
+pub fn format_exit_status(code: i64) -> str {
+    if code >= 0i64 {
+        "exit ${code}"
+    } else if code == -1i64 {
+        "unknown exit status"
+    } else {
+        "signal ${0i64 - code}"
+    }
+}
+
+/// Delivers a best-effort native desktop notification. Unsupported operating
+/// systems and missing notifier binaries fail quietly; the daemon never blocks
+/// on the notification helper because it is launched detached.
+pub fn system_send(title: str, body: str) needs { std.sys.Process } {
+    let os = std.os.target_os()
+    if os == 0u8 {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "command -v notify-send >/dev/null 2>&1 || exit 0; notify-send --app-name=lugtty --icon=dialog-information \"$1\" \"$2\" </dev/null >/dev/null 2>&1 &")
+        std.sys.arg(mut cmd, "lugtty-notify")
+        std.sys.arg(mut cmd, title)
+        std.sys.arg(mut cmd, body)
+        let ok = try {
+            let _ = std.sys.Process.run(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        let _ = ok
+    } else if os == 1u8 {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "command -v osascript >/dev/null 2>&1 || exit 0; osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' \"$1\" \"$2\" </dev/null >/dev/null 2>&1 &")
+        std.sys.arg(mut cmd, "lugtty-notify")
+        std.sys.arg(mut cmd, title)
+        std.sys.arg(mut cmd, body)
+        let ok = try {
+            let _ = std.sys.Process.run(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        let _ = ok
+    }
+}

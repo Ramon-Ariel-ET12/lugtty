@@ -1,0 +1,38 @@
+namespace lugtty.leader_tests
+
+test "leader timer starts only after the first action and expires at the deadline" {
+    let t = lugtty.leader.Timer.new()
+    let t = t.enter()
+    assert !t.armed()
+    assert !t.expired(1_000_000_000u64)
+    // First successful action arms a 1200 ms inactivity deadline.
+    t.after_action(1_000_000_000u64, 1200u64)
+    assert t.armed()
+    assert t.deadline_ns == 2_200_000_000u64
+    assert !t.expired(2_199_999_999u64)
+    assert t.expired(2_200_000_000u64)
+}
+
+test "subsequent leader actions reset the deadline" {
+    let t = lugtty.leader.Timer.new()
+    t.after_action(1_000_000_000u64, 1200u64)
+    t.after_action(1_500_000_000u64, 1200u64)
+    assert t.deadline_ns == 2_700_000_000u64
+    assert !t.expired(2_400_000_000u64)
+    assert t.expired(2_700_000_000u64)
+}
+
+test "zero timeout disables expiry and enter clearing discards pending deadline" {
+    let t = lugtty.leader.Timer.new()
+    t.after_action(500u64, 1200u64)
+    assert t.armed()
+    t.after_action(900u64, 0u64)
+    assert !t.armed()
+    assert !t.expired(10_000_000_000u64)
+    let entered = t.enter()
+    assert !entered.armed()
+    t.after_action(1_000u64, 1200u64)
+    t.disarm()
+    assert !t.armed()
+    assert !t.expired(10_000_000_000u64)
+}

@@ -1,0 +1,495 @@
+namespace lugtty.config
+
+@derive(Eq)
+pub struct Error {
+    pub line: u64,
+    pub message: str,
+}
+
+pub struct Binding {
+    pub mode: str,
+    pub key: str,
+    pub action: str,
+}
+
+pub struct ThemeSettings {
+    pub transparent: bool = true,
+    pub background: str = "",
+    pub foreground: str = "",
+    pub secondary: str = "",
+    pub surface: str = "",
+    pub muted: str = "",
+    pub accent: str = "",
+    pub accent_foreground: str = "",
+    pub selection: str = "",
+    pub selection_foreground: str = "",
+    pub border: str = "",
+    pub border_active: str = "",
+    pub success: str = "",
+    pub warning: str = "",
+    pub error: str = "",
+    pub info: str = "",
+    pub shadow: str = "",
+    pub card: str = "",
+    pub overlay: str = "",
+    pub menu: str = "",
+    pub notification: str = "",
+    pub search: str = "",
+    pub search_current: str = "",
+    pub border_style: str = "rounded",
+    pub status_background: bool = false,
+    pub status_bg: str = "",
+    pub status_foreground: str = "",
+    pub status_accent: str = "",
+}
+
+pub fn ThemeSettings.new() -> ThemeSettings {
+    ThemeSettings {}
+}
+
+pub struct Config {
+    pub theme: str = "lug-dark",
+    pub theme_settings: ThemeSettings = ThemeSettings.new(),
+    pub leader: str = "Alt+Space",
+    pub leader_timeout: u64 = 1200,
+    pub tmux_prefix: str = "none",
+    pub mouse: bool = true,
+    pub default_shell: str = "",
+    pub scrollback: u64 = 10000,
+    pub clipboard: str = "osc52",
+    pub status_position: str = "bottom",
+    pub icons: str = "nerd",
+    pub layouts_dir: str = "",
+    pub notify_enabled: bool = true,
+    pub notify_internal: bool = true,
+    pub notify_system: bool = false,
+    pub notify_completion: bool = true,
+    pub notify_min_duration: u64 = 5,
+    pub notify_duration: u64 = 4,
+    pub notify_history: u64 = 20,
+    pub notify_position: str = "top-right",
+    pub git_enabled: bool = true,
+    pub git_refresh: u64 = 5,
+    pub bindings: Vec<Binding> = Vec.new<Binding>(),
+}
+
+pub fn Config.new() -> Config {
+    Config {}
+}
+
+priv fn fail_at(line: u64, message: str) -> Error {
+    Error { line, message: message.clone() }
+}
+
+priv fn need_arg_str(node: lugtty.syntax.Node) -> str fails { Error } {
+    match node.arg_str(0) {
+        .Some(value) => value,
+        .None => fail fail_at(node.line, "expected a string argument"),
+    }
+}
+
+priv fn need_arg_bool(node: lugtty.syntax.Node) -> bool fails { Error } {
+    match node.arg_bool(0) {
+        .Some(value) => value,
+        .None => fail fail_at(node.line, "expected true or false"),
+    }
+}
+
+priv fn need_arg_u64(node: lugtty.syntax.Node) -> u64 fails { Error } {
+    match node.arg_u64(0) {
+        .Some(value) => value,
+        .None => fail fail_at(node.line, "expected a non-negative integer"),
+    }
+}
+
+priv fn need_prop_str(node: lugtty.syntax.Node, key: str) -> str fails { Error } {
+    match node.prop_str(key) {
+        .Some(value) => value,
+        .None => fail fail_at(node.line, "missing attribute '$key'"),
+    }
+}
+
+priv fn need_color(node: lugtty.syntax.Node, key: str) -> str fails { Error } {
+    let value = need_arg_str(node)?
+    if !lugtty.colors.valid(value) {
+        fail fail_at(node.line, "invalid color '$value' for $key (use #rrggbb, a name or 'default')")
+    }
+    value
+}
+
+priv fn is_theme(value: str) -> bool {
+    value == "lug-dark" || value == "lug-light" || value == "auto"
+}
+
+priv fn is_clipboard(value: str) -> bool {
+    value == "osc52" || value == "command" || value == "off"
+}
+
+priv fn is_mode(value: str) -> bool {
+    value == "normal" || value == "lug" || value == "resize" || value == "move" || value == "copy" || value == "scroll" || value == "search"
+}
+
+priv fn is_border_style(value: str) -> bool {
+    value == "rounded" || value == "square" || value == "heavy" || value == "ascii" || value == "none"
+}
+
+priv fn is_notify_position(value: str) -> bool {
+    value == "top-right" || value == "top-left" || value == "bottom-right" || value == "bottom-left"
+}
+
+priv fn is_icon_style(value: str) -> bool {
+    value == "nerd" || value == "ascii" || value == "auto"
+}
+
+priv fn parse_theme_block(mut cfg: Config, node: lugtty.syntax.Node) fails { Error } {
+    for child in node.children {
+        match child.name {
+            "transparent" => cfg.theme_settings.transparent = need_arg_bool(child)?,
+            "background" | "bg" => cfg.theme_settings.background = need_color(child, "background")?,
+            "foreground" | "fg" => cfg.theme_settings.foreground = need_color(child, "foreground")?,
+            "secondary" | "secondary-foreground" => cfg.theme_settings.secondary = need_color(child, "secondary")?,
+            "surface" => cfg.theme_settings.surface = need_color(child, "surface")?,
+            "muted" => cfg.theme_settings.muted = need_color(child, "muted")?,
+            "accent" => cfg.theme_settings.accent = need_color(child, "accent")?,
+            "accent-foreground" | "accent-fg" => cfg.theme_settings.accent_foreground = need_color(child, "accent-foreground")?,
+            "selection" => cfg.theme_settings.selection = need_color(child, "selection")?,
+            "selection-foreground" | "selection-fg" => cfg.theme_settings.selection_foreground = need_color(child, "selection-foreground")?,
+            "border" => cfg.theme_settings.border = need_color(child, "border")?,
+            "border-active" => cfg.theme_settings.border_active = need_color(child, "border-active")?,
+            "success" => cfg.theme_settings.success = need_color(child, "success")?,
+            "warning" => cfg.theme_settings.warning = need_color(child, "warning")?,
+            "error" => cfg.theme_settings.error = need_color(child, "error")?,
+            "info" => cfg.theme_settings.info = need_color(child, "info")?,
+            "shadow" => cfg.theme_settings.shadow = need_color(child, "shadow")?,
+            "card" | "card-background" => cfg.theme_settings.card = need_color(child, "card")?,
+            "overlay" | "overlay-background" => cfg.theme_settings.overlay = need_color(child, "overlay")?,
+            "menu" | "menu-background" => cfg.theme_settings.menu = need_color(child, "menu")?,
+            "notification" | "notification-background" => cfg.theme_settings.notification = need_color(child, "notification")?,
+            "search" | "search-background" => cfg.theme_settings.search = need_color(child, "search")?,
+            "search-current" | "search-current-background" => cfg.theme_settings.search_current = need_color(child, "search-current")?,
+            "border-style" => {
+                let value = need_arg_str(child)?
+                if !is_border_style(value) {
+                    fail fail_at(child.line, "border-style must be rounded, square, heavy, ascii or none")
+                }
+                cfg.theme_settings.border_style = value
+            }
+            "status-background" => cfg.theme_settings.status_background = need_arg_bool(child)?,
+            "status-bg" | "status-background-color" => cfg.theme_settings.status_bg = need_color(child, "status-bg")?,
+            "status-foreground" => cfg.theme_settings.status_foreground = need_color(child, "status-foreground")?,
+            "status-accent" => cfg.theme_settings.status_accent = need_color(child, "status-accent")?,
+            "status" => {
+                if child.prop_bool("background") is .Some(v) {
+                    cfg.theme_settings.status_background = v
+                }
+                if child.prop_str("background") is .Some(v) {
+                    if !lugtty.colors.valid(v) {
+                        fail fail_at(child.line, "invalid color '$v' for status background")
+                    }
+                    cfg.theme_settings.status_bg = v
+                    cfg.theme_settings.status_background = true
+                }
+                if child.prop_str("bg") is .Some(v) {
+                    if !lugtty.colors.valid(v) {
+                        fail fail_at(child.line, "invalid color '$v' for status background")
+                    }
+                    cfg.theme_settings.status_bg = v
+                    cfg.theme_settings.status_background = true
+                }
+                if child.prop_str("foreground") is .Some(v) {
+                    if !lugtty.colors.valid(v) {
+                        fail fail_at(child.line, "invalid color '$v' for status foreground")
+                    }
+                    cfg.theme_settings.status_foreground = v
+                }
+                if child.prop_str("accent") is .Some(v) {
+                    if !lugtty.colors.valid(v) {
+                        fail fail_at(child.line, "invalid color '$v' for status accent")
+                    }
+                    cfg.theme_settings.status_accent = v
+                }
+            }
+            _ => fail fail_at(child.line, "unknown theme setting '${child.name}'"),
+        }
+    }
+}
+
+priv fn parse_status(mut cfg: Config, node: lugtty.syntax.Node) fails { Error } {
+    if node.prop_str("position") is .Some(pos) {
+        if pos != "bottom" && pos != "top" && pos != "hidden" {
+            fail fail_at(node.line, "status position must be 'bottom', 'top' or 'hidden'")
+        }
+        cfg.status_position = pos
+    }
+    if node.prop_bool("hints") is .Some(_hints) {
+        // Deprecated: the global hint row was removed in favour of Neon Cards
+        // and the notification/history overlay. Accepted for compatibility.
+    }
+    if node.prop_bool("background") is .Some(bg) {
+        cfg.theme_settings.status_background = bg
+    }
+    if node.prop_str("background") is .Some(color) {
+        if !lugtty.colors.valid(color) {
+            fail fail_at(node.line, "invalid color '$color' for status background")
+        }
+        cfg.theme_settings.status_bg = color
+        cfg.theme_settings.status_background = true
+    }
+    if node.prop_str("bg") is .Some(color) {
+        if !lugtty.colors.valid(color) {
+            fail fail_at(node.line, "invalid color '$color' for status background")
+        }
+        cfg.theme_settings.status_bg = color
+        cfg.theme_settings.status_background = true
+    }
+    if node.prop_str("foreground") is .Some(color) {
+        if !lugtty.colors.valid(color) {
+            fail fail_at(node.line, "invalid color '$color' for status foreground")
+        }
+        cfg.theme_settings.status_foreground = color
+    }
+    if node.prop_str("accent") is .Some(color) {
+        if !lugtty.colors.valid(color) {
+            fail fail_at(node.line, "invalid color '$color' for status accent")
+        }
+        cfg.theme_settings.status_accent = color
+    }
+    for child in node.children {
+        match child.name {
+            "position" => {
+                let pos = need_arg_str(child)?
+                if pos != "bottom" && pos != "top" && pos != "hidden" {
+                    fail fail_at(child.line, "status position must be 'bottom', 'top' or 'hidden'")
+                }
+                cfg.status_position = pos
+            }
+            "hints" => {
+                let _ = need_arg_bool(child)?
+            }
+            "background" => {
+                if child.arg_bool(0) is .Some(v) {
+                    cfg.theme_settings.status_background = v
+                } else {
+                    cfg.theme_settings.status_bg = need_color(child, "status background")?
+                    cfg.theme_settings.status_background = true
+                }
+            }
+            "bg" | "background-color" => {
+                cfg.theme_settings.status_bg = need_color(child, "status background")?
+                cfg.theme_settings.status_background = true
+            }
+            "foreground" => cfg.theme_settings.status_foreground = need_color(child, "status foreground")?,
+            "accent" => cfg.theme_settings.status_accent = need_color(child, "status accent")?,
+            _ => fail fail_at(child.line, "unknown status setting '${child.name}'"),
+        }
+    }
+}
+
+priv fn parse_notify(mut cfg: Config, node: lugtty.syntax.Node) fails { Error } {
+    if node.prop_bool("enabled") is .Some(v) { cfg.notify_enabled = v }
+    if node.prop_bool("internal") is .Some(v) { cfg.notify_internal = v }
+    if node.prop_bool("system") is .Some(v) { cfg.notify_system = v }
+    if node.prop_bool("completion") is .Some(v) { cfg.notify_completion = v }
+    if node.prop_u64("min-duration") is .Some(v) {
+        if v > 86_400u64 { fail fail_at(node.line, "notify min-duration must be at most 86400 seconds") }
+        cfg.notify_min_duration = v
+    }
+    if node.prop_u64("duration") is .Some(v) {
+        if v > 3600u64 { fail fail_at(node.line, "notify duration must be at most 3600 seconds") }
+        cfg.notify_duration = v
+    }
+    if node.prop_u64("history") is .Some(v) {
+        if v < 1u64 || v > 100u64 { fail fail_at(node.line, "notify history must be between 1 and 100") }
+        cfg.notify_history = v
+    }
+    if node.prop_str("position") is .Some(pos) {
+        if !is_notify_position(pos) {
+            fail fail_at(node.line, "notify position must be top-right, top-left, bottom-right or bottom-left")
+        }
+        cfg.notify_position = pos
+    }
+    for child in node.children {
+        match child.name {
+            "enabled" => cfg.notify_enabled = need_arg_bool(child)?,
+            "internal" => cfg.notify_internal = need_arg_bool(child)?,
+            "system" => cfg.notify_system = need_arg_bool(child)?,
+            "completion" => cfg.notify_completion = need_arg_bool(child)?,
+            "position" => {
+                let pos = need_arg_str(child)?
+                if !is_notify_position(pos) {
+                    fail fail_at(child.line, "notify position must be top-right, top-left, bottom-right or bottom-left")
+                }
+                cfg.notify_position = pos
+            }
+            "min-duration" => {
+                let v = need_arg_u64(child)?
+                if v > 86_400u64 { fail fail_at(child.line, "notify min-duration must be at most 86400 seconds") }
+                cfg.notify_min_duration = v
+            }
+            "duration" => {
+                let v = need_arg_u64(child)?
+                if v > 3600u64 { fail fail_at(child.line, "notify duration must be at most 3600 seconds") }
+                cfg.notify_duration = v
+            }
+            "history" => {
+                let v = need_arg_u64(child)?
+                if v < 1u64 || v > 100u64 { fail fail_at(child.line, "notify history must be between 1 and 100") }
+                cfg.notify_history = v
+            }
+            _ => fail fail_at(child.line, "unknown notify setting '${child.name}'"),
+        }
+    }
+}
+
+priv fn apply_node(mut cfg: Config, node: lugtty.syntax.Node) fails { Error } {
+    match node.name {
+        "theme" => {
+            let theme = need_arg_str(node)?
+            if !is_theme(theme) {
+                fail fail_at(node.line, "unknown theme '$theme' (expected lug-dark, lug-light, auto)")
+            }
+            cfg.theme = theme
+            parse_theme_block(mut cfg, node)?
+        }
+        "leader" => {
+            let leader = need_arg_str(node)?
+            if leader.len() == 0 {
+                fail fail_at(node.line, "leader must not be empty")
+            }
+            cfg.leader = leader
+        }
+        "leader-timeout" => {
+            let ms = need_arg_u64(node)?
+            if ms > 60_000u64 {
+                fail fail_at(node.line, "leader-timeout must be between 0 and 60000 milliseconds") 
+            }
+            cfg.leader_timeout = ms
+        }
+        "git" => {
+            if node.arg_bool(0) is .Some(v) { cfg.git_enabled = v }
+            if node.prop_bool("enabled") is .Some(v) { cfg.git_enabled = v }
+            if node.prop_u64("refresh") is .Some(v) {
+                if v < 1u64 || v > 3600u64 { fail fail_at(node.line, "git refresh must be between 1 and 3600 seconds") }
+                cfg.git_refresh = v
+            }
+            for child in node.children {
+                match child.name {
+                    "enabled" => cfg.git_enabled = need_arg_bool(child)?,
+                    "refresh" => {
+                        let v = need_arg_u64(child)?
+                        if v < 1u64 || v > 3600u64 { fail fail_at(child.line, "git refresh must be between 1 and 3600 seconds") }
+                        cfg.git_refresh = v
+                    }
+                    _ => fail fail_at(child.line, "unknown git setting '${child.name}'"),
+                }
+            }
+        }
+        "tmux-prefix" | "prefix" => {
+            let prefix = need_arg_str(node)?
+            cfg.tmux_prefix = prefix
+        }
+        "mouse" => cfg.mouse = need_arg_bool(node)?,
+        "default-shell" => {
+            let shell = need_arg_str(node)?
+            cfg.default_shell = shell
+        }
+        "scrollback" => {
+            let lines = need_arg_u64(node)?
+            if lines > 1000000 {
+                fail fail_at(node.line, "scrollback must be at most 1000000 lines")
+            }
+            cfg.scrollback = lines
+        }
+        "clipboard" => {
+            let mode = need_arg_str(node)?
+            if !is_clipboard(mode) {
+                fail fail_at(node.line, "clipboard must be osc52, command or off")
+            }
+            cfg.clipboard = mode
+        }
+        "layouts-dir" => cfg.layouts_dir = need_arg_str(node)?,
+        "icons" => {
+            let style = need_arg_str(node)?
+            if !is_icon_style(style) {
+                fail fail_at(node.line, "icons must be nerd, ascii or auto")
+            }
+            cfg.icons = style
+        }
+        "status" => parse_status(mut cfg, node)?,
+        "notify" | "notifications" => parse_notify(mut cfg, node)?,
+        "bind" => {
+            let mode = need_prop_str(node, "mode")?
+            if !is_mode(mode) {
+                fail fail_at(node.line, "unknown key mode '$mode'")
+            }
+            let key = need_prop_str(node, "key")?
+            let action = need_prop_str(node, "action")?
+            if key.len() == 0 {
+                fail fail_at(node.line, "bind key must not be empty")
+            }
+            if action.len() == 0 {
+                fail fail_at(node.line, "bind action must not be empty")
+            }
+            cfg.bindings.push(Binding { mode, key, action })
+        }
+        _ => fail fail_at(node.line, "unknown config node '${node.name}'"),
+    }
+}
+
+pub fn parse(text: str) -> Config fails { Error } {
+    let nodes = try {
+        lugtty.syntax.parse(text)?
+    } catch {
+        lugtty.syntax.Error { line, message } => fail Error { line, message: message.clone() },
+    }
+    let cfg = Config.new()
+    for node in nodes {
+        apply_node(mut cfg, node)?
+    }
+    cfg
+}
+
+pub fn Config.summary(cfg: Config) -> str {
+    let parts = Vec.new<str>()
+    parts.push("theme ${cfg.theme}")
+    if cfg.theme_settings.transparent {
+        parts.push("theme.transparent true")
+    } else {
+        parts.push("theme.transparent false")
+    }
+    parts.push("theme.border-style ${cfg.theme_settings.border_style}")
+    if cfg.theme_settings.status_background {
+        parts.push("status.background true")
+    } else {
+        parts.push("status.background false")
+    }
+    parts.push("leader ${cfg.leader}")
+    parts.push("leader-timeout ${cfg.leader_timeout}ms")
+    parts.push("tmux-prefix ${cfg.tmux_prefix}")
+    if cfg.mouse {
+        parts.push("mouse true")
+    } else {
+        parts.push("mouse false")
+    }
+    if cfg.default_shell.len() > 0 {
+        parts.push("default-shell ${cfg.default_shell}")
+    } else {
+        parts.push("default-shell auto")
+    }
+    parts.push("scrollback ${cfg.scrollback}")
+    parts.push("clipboard ${cfg.clipboard}")
+    parts.push("status.position ${cfg.status_position}")
+    parts.push("icons ${cfg.icons}")
+    if cfg.notify_enabled { parts.push("notify.enabled true") } else { parts.push("notify.enabled false") }
+    if cfg.notify_internal { parts.push("notify.internal true") } else { parts.push("notify.internal false") }
+    if cfg.notify_system { parts.push("notify.system true") } else { parts.push("notify.system false") }
+    if cfg.notify_completion { parts.push("notify.completion true") } else { parts.push("notify.completion false") }
+    parts.push("notify.min-duration ${cfg.notify_min_duration}s")
+    parts.push("notify.duration ${cfg.notify_duration}s")
+    parts.push("notify.history ${cfg.notify_history}")
+    parts.push("notify.position ${cfg.notify_position}")
+    if cfg.git_enabled { parts.push("git.enabled true") } else { parts.push("git.enabled false") }
+    parts.push("git.refresh ${cfg.git_refresh}s")
+    parts.push("bindings ${cfg.bindings.len()}")
+    std.text.join(parts, "\n")
+}

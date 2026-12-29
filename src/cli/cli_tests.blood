@@ -1,0 +1,49 @@
+namespace lugtty.cli_tests
+
+test "short command aliases resolve without shadowing canonical names" {
+    assert lugtty.cli.canonical("a") == "attach-or-create"
+    assert lugtty.cli.canonical("at") == "attach"
+    assert lugtty.cli.canonical("n") == "new"
+    assert lugtty.cli.canonical("ls") == "list"
+    assert lugtty.cli.canonical("st") == "state"
+    assert lugtty.cli.canonical("k") == "kill"
+    assert lugtty.cli.canonical("sp") == "split"
+    assert lugtty.cli.canonical("fo") == "focus"
+    assert lugtty.cli.canonical("fl") == "float"
+    assert lugtty.cli.canonical("ti") == "tile"
+    assert lugtty.cli.canonical("zm") == "zoom"
+    assert lugtty.cli.canonical("se") == "send"
+    assert lugtty.cli.canonical("r") == "run"
+    assert lugtty.cli.canonical("cap") == "capture"
+    assert lugtty.cli.canonical("scr") == "scroll"
+    assert lugtty.cli.canonical("sr") == "search"
+    assert lugtty.cli.canonical("t") == "tab"
+    assert lugtty.cli.canonical("cfg") == "config"
+    assert lugtty.cli.canonical("lay") == "layout"
+    assert lugtty.cli.canonical("nt") == "notifications"
+    assert lugtty.cli.canonical("ntf") == "notify"
+    assert lugtty.cli.canonical("sd") == "shutdown"
+    assert lugtty.cli.canonical("v") == "version"
+    assert lugtty.cli.canonical("h") == "help"
+
+    assert lugtty.cli.canonical("attach-or-create") == "attach-or-create"
+    assert lugtty.cli.canonical("split") == "split"
+    assert lugtty.cli.canonical("bogus") == "bogus"
+    assert lugtty.cli.known("a")
+    assert lugtty.cli.known("attach-or-create")
+    assert lugtty.cli.known("ntf")
+    assert !lugtty.cli.known("demo")
+    assert !lugtty.cli.known("bogus")
+    assert !lugtty.cli.known("rpc")
+    assert !lugtty.cli.known("rc")
+}
+
+test "protocol error responses become readable sentences" {
+    let resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32005,\"message\":\"session 'dev' already exists\",\"data\":{\"kind\":\"duplicate_session\"}}}"
+    let raw = lugtty.cli.response_error(resp) ?? ""
+    assert raw == "session 'dev' already exists"
+    assert lugtty.cli.human_error_message(raw) == "Session 'dev' already exists."
+    assert lugtty.cli.human_error_message("request failed") == "Request failed."
+    assert lugtty.cli.response_error("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}") is .None
+    assert lugtty.cli.human_error_message("already done.") == "Already done."
+}

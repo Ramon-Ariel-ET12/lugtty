@@ -1,0 +1,61 @@
+namespace lugtty.system
+
+// Platform queries implemented directly in Blood using std.os.Libc:
+// TIOCGPGRP via ioctl for the PTY foreground process group, and readlinkat on
+// /proc/<pid>/cwd for Linux process working directories. No C helper is used.
+
+pub fn foreground_pgrp(fd: i32) -> i32 needs { std.os.Libc } {
+    if fd < 0 {
+        return -1
+    }
+    let request: u64 = if std.os.linux() {
+        0x540Fu64
+    } else if std.os.macos() {
+        0x40047467u64
+    } else {
+        return -1
+    }
+    let value = std.os.SockValue { bytes: [0u8; 128] }
+    let ok = try {
+        let _ = std.os.Libc.ioctl(fd, request, mut value)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        return -1
+    }
+    let pgrp = value.load_u32_le(0u64).to_i32()
+    if pgrp <= 0 {
+        -1
+    } else {
+        pgrp
+    }
+}
+
+pub fn process_cwd(pid: i32) -> str needs { std.os.Libc } {
+    if pid <= 0 || !std.os.linux() {
+        return ""
+    }
+    let dir = try {
+        std.os.DirFd.open_dir("/proc")?
+    } catch {
+        std.os.Errno { .. } => return "",
+    }
+    defer { dir.close_quiet() }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let name = "${pid}/cwd"
+    let n = try {
+        std.os.readlinkat(dir, name, mut buf)?
+    } catch {
+        std.os.Errno { .. } => return "",
+    }
+    if n == 0u64 || n > buf.len {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(buf[0..n])?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}

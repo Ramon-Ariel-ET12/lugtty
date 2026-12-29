@@ -1,0 +1,1383 @@
+namespace lugtty.model
+
+pub const NO_ID: u64 = 0
+
+@derive(Copy, Eq)
+pub enum Axis {
+    Columns,
+    Rows,
+}
+
+@derive(Copy, Eq)
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+@derive(Copy, Eq)
+pub enum Role {
+    Controller,
+    Observer,
+    ReadOnly,
+}
+
+@derive(Copy, Eq)
+pub enum UiMode {
+    Normal,
+    Lug,
+    Resize,
+    Move,
+    Copy,
+    Scroll,
+    Search,
+    Palette,
+    Manager,
+}
+
+@derive(Copy, Eq)
+pub enum PaneKind {
+    Terminal,
+    Command,
+    Plugin,
+}
+
+@derive(Copy, Eq)
+pub enum AgentStatus {
+    None,
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+pub fn Rect.empty() -> Rect {
+    Rect { x: 0, y: 0, width: 0, height: 0 }
+}
+
+pub fn Rect.right(r: Rect) -> u64 {
+    r.x + r.width
+}
+
+pub fn Rect.bottom(r: Rect) -> u64 {
+    r.y + r.height
+}
+
+pub fn Rect.area(r: Rect) -> u64 {
+    r.width * r.height
+}
+
+pub fn Rect.centered_in(r: Rect, width: u64, height: u64) -> Rect {
+    let w = if width > r.width { r.width } else { width }
+    let h = if height > r.height { r.height } else { height }
+    let x = r.x + (r.width - w) / 2
+    let y = r.y + (r.height - h) / 2
+    Rect { x, y, width: w, height: h }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn abs_diff(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn overlap_len(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let lo = if a0 > b0 { a0 } else { b0 }
+    let hi = if a1 < b1 { a1 } else { b1 }
+    if hi > lo { hi - lo } else { 0 }
+}
+
+// Splits a rectangle along an axis. A 1-cell divider is reserved when there
+// is room; both children are at least 1 cell unless the input is degenerate.
+pub fn split_rect(r: Rect, axis: Axis, ratio_bp: u64) -> (Rect, Rect) {
+    let ratio = if ratio_bp < 100 { 100 } else if ratio_bp > 9900 { 9900 } else { ratio_bp }
+    match axis {
+        Axis.Columns => {
+            if r.width == 0 {
+                return (Rect.empty(), Rect.empty())
+            }
+            if r.width == 1 {
+                return (Rect { x: r.x, y: r.y, width: 1, height: r.height }, Rect { x: r.x + 1, y: r.y, width: 0, height: r.height })
+            }
+            let gap = if r.width >= 3 { 1 } else { 0 }
+            let usable = r.width - gap
+            let first = (usable * ratio) / 10000
+            if usable >= 2 {
+                if first < 1 { first = 1 }
+                if first > usable - 1 { first = usable - 1 }
+            } else {
+                first = usable
+            }
+            let second = usable - first
+            let left = Rect { x: r.x, y: r.y, width: first, height: r.height }
+            let right = Rect { x: r.x + first + gap, y: r.y, width: second, height: r.height }
+            (left, right)
+        }
+        Axis.Rows => {
+            if r.height == 0 {
+                return (Rect.empty(), Rect.empty())
+            }
+            if r.height == 1 {
+                return (Rect { x: r.x, y: r.y, width: r.width, height: 1 }, Rect { x: r.x, y: r.y + 1, width: r.width, height: 0 })
+            }
+            let gap = if r.height >= 3 { 1 } else { 0 }
+            let usable = r.height - gap
+            let first = (usable * ratio) / 10000
+            if usable >= 2 {
+                if first < 1 { first = 1 }
+                if first > usable - 1 { first = usable - 1 }
+            } else {
+                first = usable
+            }
+            let second = usable - first
+            let top = Rect { x: r.x, y: r.y, width: r.width, height: first }
+            let bottom = Rect { x: r.x, y: r.y + first + gap, width: r.width, height: second }
+            (top, bottom)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CellKind {
+    Pane { pane: u64 },
+    Split { axis: Axis, ratio_bp: u64, first: u64, second: u64 },
+    Dead,
+}
+
+@derive(Eq)
+pub struct LayoutCell {
+    pub id: u64,
+    pub kind: CellKind,
+    pub parent: u64,
+    pub rect: Rect,
+}
+
+@derive(Copy, Eq)
+pub struct FloatOptions {
+    pub modal: bool = false,
+    pub pinned: bool = false,
+}
+
+pub fn FloatOptions.new() -> FloatOptions {
+    FloatOptions {}
+}
+
+pub struct Pane {
+    pub id: u64,
+    pub title: str,
+    pub cwd: str,
+    pub command: str,
+    pub argv: Vec<str>,
+    pub shell: str,
+    pub kind: PaneKind,
+    pub floating: bool,
+    pub modal: bool,
+    pub pinned: bool,
+    pub hidden: bool,
+    pub float_rect: Rect,
+    pub z_index: u64,
+    pub exit_status: Option<i64>,
+    pub status: AgentStatus,
+}
+
+pub fn Pane.new(id: u64, title: str, command: str) -> Pane {
+    Pane {
+        id,
+        title: title.clone(),
+        cwd: "",
+        command: command.clone(),
+        argv: Vec.new<str>(),
+        shell: "",
+        kind: PaneKind.Terminal,
+        floating: false,
+        modal: false,
+        pinned: false,
+        hidden: false,
+        float_rect: Rect.empty(),
+        z_index: 0,
+        exit_status: .None,
+        status: AgentStatus.None,
+    }
+}
+
+pub fn Pane.with_cwd(move p: Pane, cwd: str) -> Pane {
+    Pane { cwd: cwd.clone(), ..p }
+}
+
+pub fn Pane.with_shell(move p: Pane, shell: str) -> Pane {
+    Pane { shell: shell.clone(), ..p }
+}
+
+pub struct Window {
+    pub id: u64,
+    pub name: str,
+    pub panes: Vec<Pane>,
+    pub cells: Vec<LayoutCell>,
+    pub root: u64,
+    pub active_pane: u64,
+    pub zoomed: bool,
+    pub modal_pane: u64,
+    pub area: Rect,
+    pub next_cell_id: u64,
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    NotFound,
+    PaneNotFound,
+    CellNotFound,
+    TargetNotTiled,
+    NotFloating,
+    NotTiled,
+    ModalExists,
+    LastPane,
+    RatioOutOfRange,
+    DuplicatePane,
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.NotFound => "not found",
+        Error.PaneNotFound => "pane not found",
+        Error.CellNotFound => "layout cell not found",
+        Error.TargetNotTiled => "target pane is not tiled",
+        Error.NotFloating => "pane is not floating",
+        Error.NotTiled => "pane is not tiled",
+        Error.ModalExists => "window already has a modal pane",
+        Error.LastPane => "cannot remove the last pane in a window",
+        Error.RatioOutOfRange => "split ratio must be between 1% and 99%",
+        Error.DuplicatePane => "pane id already exists in this window",
+    }
+}
+
+priv fn find_pane_index(w: Window, pane_id: u64) -> Option<u64> {
+    for i in 0..w.panes.len() {
+        if w.panes[i].id == pane_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_pane(w: Window, pane_id: u64) -> bool {
+    find_pane_index(w, pane_id).is_some()
+}
+
+priv fn cell_index(cells: Vec<LayoutCell>, cell_id: u64) -> Option<u64> {
+    for i in 0..cells.len() {
+        if cells[i].id == cell_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_leaf(cells: Vec<LayoutCell>, pane_id: u64) -> Option<u64> {
+    for i in 0..cells.len() {
+        match cells[i].kind {
+            CellKind.Pane { pane } => {
+                if pane == pane_id {
+                    return .Some(i)
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn relayout_cells(mut cells: Vec<LayoutCell>, cell_id: u64, rect: Rect) {
+    if cell_id == 0 {
+        return
+    }
+    let idx = match cell_index(cells, cell_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    cells[idx].rect = rect
+    let kind = cells[idx].kind
+    match kind {
+        CellKind.Split { axis, ratio_bp, first, second } => {
+            let (r1, r2) = split_rect(rect, axis, ratio_bp)
+            relayout_cells(mut cells, first, r1)
+            relayout_cells(mut cells, second, r2)
+        }
+        _ => {}
+    }
+}
+
+priv fn choose_active_pane(w: Window) -> u64 {
+    // Prefer a tiled pane when focus falls back from a hidden float.
+    for p in w.panes {
+        if !p.hidden && !p.floating {
+            return p.id
+        }
+    }
+    let best_id: u64 = 0
+    let best_z: u64 = 0
+    for p in w.panes {
+        if !p.hidden && p.floating && (best_id == 0 || p.z_index > best_z) {
+            best_id = p.id
+            best_z = p.z_index
+        }
+    }
+    if best_id != 0 {
+        return best_id
+    }
+    for p in w.panes {
+        if !p.hidden {
+            return p.id
+        }
+    }
+    if w.panes.len() > 0 {
+        w.panes[0].id
+    } else {
+        0
+    }
+}
+
+pub fn Window.create(id: u64, name: str, move pane: Pane, area: Rect) -> Window {
+    let panes = Vec.new<Pane>()
+    let cells = Vec.new<LayoutCell>()
+    let root: u64 = 0
+    let modal: u64 = 0
+    let next_cell: u64 = 1
+    let pane_id = pane.id
+    if pane.floating {
+        if pane.modal {
+            modal = pane.id
+        }
+    } else {
+        cells.push(LayoutCell { id: 1, kind: .Pane { pane: pane.id }, parent: 0, rect: area })
+        root = 1
+        next_cell = 2
+    }
+    panes.push(move pane)
+    Window {
+        id,
+        name: name.clone(),
+        panes,
+        cells,
+        root,
+        active_pane: pane_id,
+        zoomed: false,
+        modal_pane: modal,
+        area,
+        next_cell_id: next_cell,
+    }
+}
+
+pub fn Window.pane_index(w: Window, pane_id: u64) -> Option<u64> {
+    find_pane_index(w, pane_id)
+}
+
+pub fn Window.pane_count(w: Window) -> u64 {
+    w.panes.len()
+}
+
+pub fn Window.tiled_count(w: Window) -> u64 {
+    let count: u64 = 0
+    for p in w.panes {
+        if !p.floating {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn Window.floating_count(w: Window) -> u64 {
+    let count: u64 = 0
+    for p in w.panes {
+        if p.floating {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn Window.relayout(mut w: Window, area: Rect) {
+    w.area = area
+    let root = w.root
+    if root != 0 {
+        relayout_cells(mut w.cells, root, area)
+    }
+    // Floats live in window coordinates and must follow terminal resizes:
+    // keep each card inside the new area with its title bar reachable.
+    for pi in 0..w.panes.len() {
+        if w.panes[pi].floating {
+            w.panes[pi].float_rect = clamp_float_rect(w.panes[pi].float_rect, area)
+        }
+    }
+}
+
+pub fn Window.pane_rect(w: Window, pane_id: u64) -> Rect fails { Error } {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    }
+    let floating = w.panes[idx].floating
+    if floating {
+        return w.panes[idx].float_rect
+    }
+    let leaf = match find_leaf(w.cells, pane_id) {
+        .Some(i) => i,
+        .None => fail .CellNotFound,
+    }
+    if w.zoomed && w.active_pane == pane_id {
+        w.area
+    } else {
+        w.cells[leaf].rect
+    }
+}
+
+pub fn Window.split_pane(mut w: Window, target_pane: u64, move new_pane: Pane, axis: Axis, ratio_bp: u64) -> u64 fails { Error } {
+    if ratio_bp < 100 || ratio_bp > 9900 {
+        fail .RatioOutOfRange
+    }
+    if has_pane(w, new_pane.id) {
+        fail .DuplicatePane
+    }
+    if !has_pane(w, target_pane) {
+        fail .PaneNotFound
+    }
+    let leaf_idx = match find_leaf(w.cells, target_pane) {
+        .Some(i) => i,
+        .None => fail .TargetNotTiled,
+    }
+    let new_id = new_pane.id
+    let parent_id = w.cells[leaf_idx].id
+    let first_cell_id = w.next_cell_id
+    let second_cell_id = first_cell_id + 1
+    w.cells[leaf_idx].kind = .Split { axis, ratio_bp, first: first_cell_id, second: second_cell_id }
+    w.cells.push(LayoutCell { id: first_cell_id, kind: .Pane { pane: target_pane }, parent: parent_id, rect: Rect.empty() })
+    w.cells.push(LayoutCell { id: second_cell_id, kind: .Pane { pane: new_id }, parent: parent_id, rect: Rect.empty() })
+    w.next_cell_id += 2
+    w.panes.push(move new_pane)
+    w.active_pane = new_id
+    w.zoomed = false
+    let area = w.area
+    w.relayout(area)
+    new_id
+}
+
+priv fn add_tiled_leaf(mut w: Window, pane_id: u64) -> u64 {
+    let cell_id = w.next_cell_id
+    w.next_cell_id += 1
+    if w.root == 0 {
+        w.cells.push(LayoutCell { id: cell_id, kind: .Pane { pane: pane_id }, parent: 0, rect: Rect.empty() })
+        w.root = cell_id
+        let area = w.area
+        w.relayout(area)
+        return cell_id
+    }
+    let target: u64 = 0
+    for c in w.cells {
+        match c.kind {
+            CellKind.Pane { pane } => {
+                if target == 0 {
+                    target = pane
+                }
+            }
+            _ => {}
+        }
+    }
+    let leaf_idx = match find_leaf(w.cells, target) {
+        .Some(i) => i,
+        .None => return 0,
+    }
+    let parent_id = w.cells[leaf_idx].id
+    let first = w.next_cell_id
+    let second = first + 1
+    w.next_cell_id += 2
+    w.cells[leaf_idx].kind = .Split { axis: Axis.Columns, ratio_bp: 5000, first, second }
+    w.cells.push(LayoutCell { id: first, kind: .Pane { pane: target }, parent: parent_id, rect: Rect.empty() })
+    w.cells.push(LayoutCell { id: second, kind: .Pane { pane: pane_id }, parent: parent_id, rect: Rect.empty() })
+    let area = w.area
+    w.relayout(area)
+    second
+}
+
+pub fn Window.create_floating(mut w: Window, move pane: Pane, rect: Rect, options: FloatOptions) -> u64 fails { Error } {
+    if has_pane(w, pane.id) {
+        fail .DuplicatePane
+    }
+    if w.modal_pane != 0 {
+        fail .ModalExists
+    }
+    let new_id = pane.id
+    let clamped = clamp_float_rect(rect, w.area)
+    let max_z: u64 = 0
+    for p in w.panes {
+        if p.floating && p.z_index > max_z {
+            max_z = p.z_index
+        }
+    }
+    let pane_to_add = Pane { floating: true, modal: options.modal, pinned: options.pinned, hidden: false, float_rect: clamped, z_index: max_z + 1, ..pane }
+    w.panes.push(pane_to_add)
+    if options.modal {
+        w.modal_pane = new_id
+    }
+    w.active_pane = new_id
+    w.zoomed = false
+    new_id
+}
+
+pub const FLOAT_MIN_COLS: u64 = 6u64;
+pub const FLOAT_MIN_ROWS: u64 = 4u64;
+pub const FLOAT_DEFAULT_COLS_PCT: u64 = 70u64;
+pub const FLOAT_DEFAULT_ROWS_PCT: u64 = 60u64;
+pub const FLOAT_CASCADE_STEP: u64 = 2u64;
+
+/// Minimum floating size for an area: enough for a rounded title bar and a
+/// usable inner cell, but never larger than the available terminal.
+pub fn float_min_size(area: Rect) -> (u64, u64) {
+    let min_w = if area.width < FLOAT_MIN_COLS { area.width } else { FLOAT_MIN_COLS }
+    let min_h = if area.height < FLOAT_MIN_ROWS { area.height } else { FLOAT_MIN_ROWS }
+    (min_w, min_h)
+}
+
+/// Central floating-geometry constraint: minimum size, maximum size and full
+/// clamping inside `area`, so a card can never become zero-sized, negative,
+/// off-screen or lose its title bar.
+pub fn clamp_float_rect(r: Rect, area: Rect) -> Rect {
+    let mins = float_min_size(area)
+    let min_w = mins.0
+    let min_h = mins.1
+    let max_w = area.width
+    let max_h = area.height
+    let w = if r.width < min_w {
+        min_w
+    } else if r.width > max_w {
+        max_w
+    } else {
+        r.width
+    }
+    let h = if r.height < min_h {
+        min_h
+    } else if r.height > max_h {
+        max_h
+    } else {
+        r.height
+    }
+    let max_x = if area.width > w { area.x + area.width - w } else { area.x }
+    let max_y = if area.height > h { area.y + area.height - h } else { area.y }
+    let x = if r.x < area.x {
+        area.x
+    } else if r.x > max_x {
+        max_x
+    } else {
+        r.x
+    }
+    let y = if r.y < area.y {
+        area.y
+    } else if r.y > max_y {
+        max_y
+    } else {
+        r.y
+    }
+    Rect { x, y, width: w, height: h }
+}
+
+/// Default placement for a new floating pane: centered 70% x 60%, with a
+/// small cascade for additional floats so cards remain individually visible.
+pub fn Window.default_float_rect(w: Window) -> Rect {
+    let area = w.area
+    let fw = if area.width > 20 { (area.width * FLOAT_DEFAULT_COLS_PCT) / 100 } else { area.width }
+    let fh = if area.height > 8 { (area.height * FLOAT_DEFAULT_ROWS_PCT) / 100 } else { area.height }
+    let base = Rect.centered_in(area, fw, fh)
+    let count = w.floating_count()
+    let step = if count > 4 { (count % 4) * FLOAT_CASCADE_STEP } else { count * FLOAT_CASCADE_STEP }
+    let cascaded = Rect {
+        x: if base.x + step < area.x + area.width { base.x + step } else { base.x },
+        y: if base.y + step / 2 < area.y + area.height { base.y + step / 2 } else { base.y },
+        width: base.width,
+        height: base.height,
+    }
+    clamp_float_rect(cascaded, area)
+}
+
+priv fn detach_leaf(mut w: Window, pane_id: u64) -> u64 {
+    let leaf_idx = match find_leaf(w.cells, pane_id) {
+        .Some(i) => i,
+        .None => return 0,
+    }
+    let cell_id = w.cells[leaf_idx].id
+    let parent_id = w.cells[leaf_idx].parent
+    w.cells[leaf_idx].kind = .Dead
+    if parent_id == 0 {
+        w.root = 0
+        return 0
+    }
+    let parent_idx = match cell_index(w.cells, parent_id) {
+        .Some(i) => i,
+        .None => return 0,
+    }
+    let kind = w.cells[parent_idx].kind
+    let sibling_id = match kind {
+        CellKind.Split { first, second, .. } => {
+            if first == cell_id { second } else { first }
+        }
+        _ => return 0,
+    }
+    let sibling_idx = match cell_index(w.cells, sibling_id) {
+        .Some(i) => i,
+        .None => return 0,
+    }
+    let sibling_kind = w.cells[sibling_idx].kind
+    w.cells[parent_idx].kind = sibling_kind
+    w.cells[sibling_idx].kind = .Dead
+    let promoted = match sibling_kind {
+        CellKind.Pane { pane } => pane,
+        _ => 0,
+    }
+    match sibling_kind {
+        CellKind.Split { first, second, .. } => {
+            if cell_index(w.cells, first) is .Some(i) {
+                w.cells[i].parent = parent_id
+            }
+            if cell_index(w.cells, second) is .Some(i) {
+                w.cells[i].parent = parent_id
+            }
+        }
+        _ => {}
+    }
+    promoted
+}
+
+pub fn Window.remove_pane(mut w: Window, pane_id: u64) -> u64 fails { Error } {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    }
+    if w.panes.len() == 1 {
+        fail .LastPane
+    }
+    let floating = w.panes[idx].floating
+    let promoted: u64 = 0
+    if !floating {
+        promoted = detach_leaf(mut w, pane_id)
+    }
+    let _removed = try {
+        w.panes.remove(idx)?
+    } catch {
+        NotFound { .. } => fail .NotFound,
+    }
+    if w.modal_pane == pane_id {
+        w.modal_pane = 0
+    }
+    if w.active_pane == pane_id {
+        if promoted != 0 && has_pane(w, promoted) {
+            w.active_pane = promoted
+        } else {
+            w.active_pane = choose_active_pane(w)
+        }
+        w.zoomed = false
+    }
+    let area = w.area
+    w.relayout(area)
+    w.active_pane
+}
+
+pub fn Window.focus_pane(mut w: Window, pane_id: u64) -> u64 fails { Error } {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    }
+    if w.modal_pane != 0 && w.modal_pane != pane_id {
+        if find_pane_index(w, w.modal_pane) is .Some(mi) && !w.panes[mi].hidden {
+            fail .ModalExists
+        }
+    }
+    if w.panes[idx].hidden {
+        w.panes[idx].hidden = false
+        if w.panes[idx].floating {
+            raise_float_internal(mut w, pane_id)
+        }
+    }
+    w.active_pane = pane_id
+    if w.panes[idx].floating {
+        raise_float_internal(mut w, pane_id)
+    }
+    pane_id
+}
+
+priv fn raise_float_internal(mut w: Window, pane_id: u64) {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let max_z: u64 = 0
+    for p in w.panes {
+        if p.z_index > max_z {
+            max_z = p.z_index
+        }
+    }
+    w.panes[idx].z_index = max_z + 1
+}
+
+pub fn Window.focus_next(mut w: Window) -> u64 {
+    let n = w.panes.len()
+    if n == 0 {
+        return 0
+    }
+    if w.modal_pane != 0 && find_pane_index(w, w.modal_pane) is .Some(mi) && !w.panes[mi].hidden {
+        w.active_pane = w.modal_pane
+        return w.active_pane
+    }
+    let cur = match find_pane_index(w, w.active_pane) {
+        .Some(i) => i,
+        .None => 0,
+    }
+    let step: u64 = 1
+    while step <= n {
+        let i = (cur + step) % n
+        if !w.panes[i].hidden {
+            w.active_pane = w.panes[i].id
+            if w.panes[i].floating {
+                raise_float_internal(mut w, w.panes[i].id)
+            }
+            return w.active_pane
+        }
+        step += 1
+    }
+    w.active_pane
+}
+
+pub fn Window.focus_prev(mut w: Window) -> u64 {
+    let n = w.panes.len()
+    if n == 0 {
+        return 0
+    }
+    if w.modal_pane != 0 && find_pane_index(w, w.modal_pane) is .Some(mi) && !w.panes[mi].hidden {
+        w.active_pane = w.modal_pane
+        return w.active_pane
+    }
+    let cur = match find_pane_index(w, w.active_pane) {
+        .Some(i) => i,
+        .None => 0,
+    }
+    let step: u64 = 1
+    while step <= n {
+        let i = (cur + n - (step % n)) % n
+        if !w.panes[i].hidden {
+            w.active_pane = w.panes[i].id
+            if w.panes[i].floating {
+                raise_float_internal(mut w, w.panes[i].id)
+            }
+            return w.active_pane
+        }
+        step += 1
+    }
+    w.active_pane
+}
+
+priv fn in_direction(dir: Direction, from: Rect, candidate: Rect) -> bool {
+    match dir {
+        Direction.Left => candidate.x + candidate.width <= from.x,
+        Direction.Right => candidate.x >= from.x + from.width,
+        Direction.Up => candidate.y + candidate.height <= from.y,
+        Direction.Down => candidate.y >= from.y + from.height,
+    }
+}
+
+priv fn primary_gap(dir: Direction, from: Rect, candidate: Rect) -> u64 {
+    match dir {
+        Direction.Left => from.x - (candidate.x + candidate.width),
+        Direction.Right => candidate.x - (from.x + from.width),
+        Direction.Up => from.y - (candidate.y + candidate.height),
+        Direction.Down => candidate.y - (from.y + from.height),
+    }
+}
+
+pub fn Window.focus_direction(mut w: Window, dir: Direction) -> u64 {
+    if w.zoomed || w.active_pane == 0 {
+        return w.active_pane
+    }
+    if w.modal_pane != 0 && find_pane_index(w, w.modal_pane) is .Some(mi) && !w.panes[mi].hidden {
+        w.active_pane = w.modal_pane
+        return w.active_pane
+    }
+    let active_rect = Window.pane_rect(w, w.active_pane) ?? Rect.empty()
+    let best_id: u64 = 0
+    let best_score: u64 = 0
+    let found = false
+    for p in w.panes {
+        if p.id == w.active_pane || p.hidden {
+            continue
+        }
+        let rect = if p.floating {
+            p.float_rect
+        } else {
+            let r = Window.pane_rect(w, p.id) ?? Rect.empty()
+            if r.area() == 0 {
+                continue
+            }
+            r
+        }
+        if !in_direction(dir, active_rect, rect) {
+            continue
+        }
+        let gap = primary_gap(dir, active_rect, rect)
+        let perp = match dir {
+            Direction.Left | Direction.Right => {
+                let a = active_rect.y * 2 + active_rect.height
+                let b = rect.y * 2 + rect.height
+                abs_diff(a, b)
+            }
+            Direction.Up | Direction.Down => {
+                let a = active_rect.x * 2 + active_rect.width
+                let b = rect.x * 2 + rect.width
+                abs_diff(a, b)
+            }
+        }
+        let overlap = match dir {
+            Direction.Left | Direction.Right => overlap_len(active_rect.y, active_rect.y + active_rect.height, rect.y, rect.y + rect.height),
+            Direction.Up | Direction.Down => overlap_len(active_rect.x, active_rect.x + active_rect.width, rect.x, rect.x + rect.width),
+        }
+        let overlap_penalty = if overlap > 0 { 0 } else { 1000000 }
+        let score = gap * 1000000 + overlap_penalty + perp
+        if !found || score < best_score || (score == best_score && p.id < best_id) {
+            found = true
+            best_score = score
+            best_id = p.id
+        }
+    }
+    if found {
+        w.active_pane = best_id
+        let bi = find_pane_index(w, best_id) ?? 0u64
+        if w.panes.len() > 0 && w.panes[bi].floating {
+            raise_float_internal(mut w, best_id)
+        }
+    }
+    w.active_pane
+}
+
+pub fn Window.zoom_toggle(mut w: Window) -> bool fails { Error } {
+    let idx = match find_pane_index(w, w.active_pane) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    }
+    if w.panes[idx].floating {
+        return w.zoomed
+    }
+    w.zoomed = !w.zoomed
+    w.zoomed
+}
+
+pub fn Window.toggle_float(mut w: Window, pane_id: u64) -> u64 fails { Error } {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    }
+    if w.panes[idx].floating {
+        // Float -> tile beside the first tiled pane (or as the only tile).
+        w.panes[idx].floating = false
+        w.panes[idx].hidden = false
+        w.panes[idx].modal = false
+        w.panes[idx].pinned = false
+        w.panes[idx].float_rect = Rect.empty()
+        w.panes[idx].z_index = 0
+        if w.modal_pane == pane_id {
+            w.modal_pane = 0
+        }
+        let _ = add_tiled_leaf(mut w, pane_id)
+        w.active_pane = pane_id
+        w.zoomed = false
+        let area = w.area
+        w.relayout(area)
+    } else {
+        // Tile -> float, preserving the pane, its process and terminal state.
+        if w.modal_pane != 0 {
+            fail .ModalExists
+        }
+        let _ = detach_leaf(mut w, pane_id)
+        let rect = Window.default_float_rect(w)
+        w.panes[idx].floating = true
+        w.panes[idx].hidden = false
+        w.panes[idx].modal = false
+        w.panes[idx].pinned = false
+        w.panes[idx].float_rect = rect
+        let max_z: u64 = 0
+        for p in w.panes {
+            if p.floating && p.z_index > max_z {
+                max_z = p.z_index
+            }
+        }
+        w.panes[idx].z_index = max_z + 1
+        w.active_pane = pane_id
+        w.zoomed = false
+        let area = w.area
+        w.relayout(area)
+    }
+    pane_id
+}
+
+pub fn Window.toggle_modal(mut w: Window, pane_id: u64) -> bool fails { Error } {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    };
+    if !w.panes[idx].floating {
+        fail .NotFloating
+    }
+    if w.modal_pane == pane_id {
+        w.modal_pane = 0
+        w.panes[idx].modal = false
+        return false
+    }
+    if w.modal_pane != 0 {
+        fail .ModalExists
+    }
+    w.modal_pane = pane_id
+    w.panes[idx].modal = true
+    w.panes[idx].hidden = false
+    w.active_pane = pane_id
+    raise_float_internal(mut w, pane_id)
+    true
+}
+
+pub fn Window.toggle_pin(mut w: Window, pane_id: u64) -> bool fails { Error } {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    }
+    if !w.panes[idx].floating {
+        fail .NotFloating
+    }
+    w.panes[idx].pinned = !w.panes[idx].pinned
+    w.panes[idx].pinned
+}
+
+pub fn Window.toggle_hidden(mut w: Window, pane_id: u64) -> bool fails { Error } {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    }
+    if !w.panes[idx].floating {
+        fail .NotFloating
+    }
+    let hidden = !w.panes[idx].hidden
+    w.panes[idx].hidden = hidden
+    if hidden {
+        if w.modal_pane == pane_id {
+            w.modal_pane = 0
+            w.panes[idx].modal = false
+        }
+        if w.active_pane == pane_id {
+            w.active_pane = choose_active_pane(w)
+        }
+    } else {
+        raise_float_internal(mut w, pane_id)
+        w.active_pane = pane_id
+    }
+    hidden
+}
+
+pub fn Window.raise_float(mut w: Window, pane_id: u64) -> u64 fails { Error } {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => fail .PaneNotFound,
+    }
+    if !w.panes[idx].floating {
+        fail .NotFloating
+    }
+    raise_float_internal(mut w, pane_id)
+    w.panes[idx].z_index
+}
+
+/// Resizes the active pane. Tiled panes adjust the nearest enclosing split
+/// on the requested axis by `step` percent; floating panes change size in
+/// cells, staying inside the window area.
+pub fn Window.resize_active(mut w: Window, dir: Direction, step: u64) -> bool {
+    let idx = match find_pane_index(w, w.active_pane) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if w.panes[idx].floating {
+        if w.panes[idx].pinned {
+            return false
+        }
+        let area = w.area
+        let r = clamp_float_rect(w.panes[idx].float_rect, area)
+        let mins = float_min_size(area)
+        let min_w = mins.0
+        let min_h = mins.1
+        let delta = if step < 1 { 1 } else { step } * FLOAT_CASCADE_STEP
+        let nr: Rect = match dir {
+            Direction.Left => Rect { x: r.x, y: r.y, width: if r.width > min_w + delta { r.width - delta } else { min_w }, height: r.height },
+            Direction.Right => {
+                let max_w = if area.x + area.width > r.x { area.x + area.width - r.x } else { r.width };
+                Rect { x: r.x, y: r.y, width: if r.width + delta < max_w { r.width + delta } else { max_w }, height: r.height }
+            },
+            Direction.Up => Rect { x: r.x, y: r.y, width: r.width, height: if r.height > min_h + delta { r.height - delta } else { min_h } },
+            Direction.Down => {
+                let max_h = if area.y + area.height > r.y { area.y + area.height - r.y } else { r.height };
+                Rect { x: r.x, y: r.y, width: r.width, height: if r.height + delta < max_h { r.height + delta } else { max_h } }
+            },
+        }
+        let nr = clamp_float_rect(nr, area)
+        let changed = nr.width != r.width || nr.height != r.height || nr.x != r.x || nr.y != r.y
+        w.panes[idx].float_rect = nr
+        return changed
+    }
+    let leaf = match find_leaf(w.cells, w.active_pane) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let delta_bp = if step < 1 { 100 } else if step > 50 { 5000 } else { step * 100 }
+    let mut_cell = w.cells[leaf].parent
+    let changed = false
+    while mut_cell != 0 {
+        let ci = match cell_index(w.cells, mut_cell) {
+            .Some(i) => i,
+            .None => break,
+        }
+        let parent = w.cells[ci].parent
+        match w.cells[ci].kind {
+            CellKind.Split { axis, ratio_bp, first, second } => {
+                let matches = match dir {
+                    Direction.Left | Direction.Right => axis == Axis.Columns,
+                    Direction.Up | Direction.Down => axis == Axis.Rows,
+                }
+                if matches {
+                    let dec = dir == Direction.Left || dir == Direction.Up
+                    let raw = if dec { if ratio_bp > delta_bp { ratio_bp - delta_bp } else { 100 } } else { ratio_bp + delta_bp }
+                    let clamped = if raw < 500 { 500 } else if raw > 9500 { 9500 } else { raw }
+                    w.cells[ci].kind = .Split { axis, ratio_bp: clamped, first, second }
+                    changed = true
+                    break
+                }
+            }
+            _ => {}
+        }
+        mut_cell = parent
+    }
+    if changed {
+        let area = w.area
+        w.relayout(area)
+    }
+    changed
+}
+
+/// Swaps the active pane with the nearest pane in `dir`, useful for the
+/// move mode and layout rearrangement.
+pub fn Window.swap_active(mut w: Window, dir: Direction) -> u64 {
+    let a = w.active_pane
+    let target = w.focus_direction(dir)
+    w.active_pane = a
+    if target == 0 || target == a {
+        return a
+    }
+    let ai = match find_pane_index(w, a) {
+        .Some(i) => i,
+        .None => return a,
+    }
+    let bi = match find_pane_index(w, target) {
+        .Some(i) => i,
+        .None => return a,
+    }
+    let a_float = w.panes[ai].floating
+    let b_float = w.panes[bi].floating
+    if a_float || b_float {
+        return a
+    }
+    // Update the leaf cells' pane ids.
+    for i in 0..w.cells.len() {
+        match w.cells[i].kind {
+            CellKind.Pane { pane } => {
+                if pane == a {
+                    w.cells[i].kind = .Pane { pane: target }
+                } else if pane == target {
+                    w.cells[i].kind = .Pane { pane: a }
+                }
+            }
+            _ => {}
+        }
+    }
+    w.active_pane = a
+    let area = w.area
+    w.relayout(area)
+    a
+}
+
+priv fn gap_split_in(cells: Vec<LayoutCell>, cell_id: u64, x: u64, y: u64) -> Option<u64> {
+    if cell_id == 0 {
+        return .None
+    }
+    let idx = match cell_index(cells, cell_id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    match cells[idx].kind {
+        CellKind.Split { axis, ratio_bp, first, second } => {
+            let _ = ratio_bp
+            let rect = cells[idx].rect
+            let fi = cell_index(cells, first)
+            let si = cell_index(cells, second)
+            if fi is .None || si is .None {
+                return .None
+            }
+            let f = cells[fi ?? 0u64].rect
+            let s = cells[si ?? 0u64].rect
+            if f.area() > 0 && s.area() > 0 {
+                match axis {
+                    Axis.Columns => {
+                        let gap_x = f.x + f.width
+                        if x == gap_x && s.x > gap_x && y >= rect.y && y < rect.y + rect.height {
+                            return .Some(cell_id)
+                        }
+                    }
+                    Axis.Rows => {
+                        let gap_y = f.y + f.height
+                        if y == gap_y && s.y > gap_y && x >= rect.x && x < rect.x + rect.width {
+                            return .Some(cell_id)
+                        }
+                    }
+                }
+            }
+            if gap_split_in(cells, first, x, y) is .Some(found) {
+                return .Some(found)
+            }
+            return gap_split_in(cells, second, x, y)
+        }
+        _ => .None,
+    }
+}
+
+/// Returns the split cell whose divider is at client cell `(x, y)`.
+pub fn Window.gap_split_at(w: Window, x: u64, y: u64) -> Option<u64> {
+    gap_split_in(w.cells, w.root, x, y)
+}
+
+/// Moves divider `split_cell_id` to pointer position `(x, y)`, updating the
+/// split ratio from the cell geometry.
+pub fn Window.resize_split_to(mut w: Window, split_cell_id: u64, x: u64, y: u64) -> bool {
+    let idx = match cell_index(w.cells, split_cell_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    match w.cells[idx].kind {
+        CellKind.Split { axis, ratio_bp, first, second } => {
+            let rect = w.cells[idx].rect
+            let mut_ratio = ratio_bp
+            if axis is Axis.Columns {
+                let gap = if rect.width >= 3 { 1u64 } else { 0u64 }
+                let usable = if rect.width > gap { rect.width - gap } else { 0u64 }
+                if usable < 2 {
+                    return false
+                }
+                let rel = if x > rect.x { x - rect.x } else { 0u64 }
+                let first_w = if rel < 1 { 1 } else if rel > usable - 1 { usable - 1 } else { rel }
+                mut_ratio = (first_w * 10000u64) / usable
+            } else {
+                let gap = if rect.height >= 3 { 1u64 } else { 0u64 }
+                let usable = if rect.height > gap { rect.height - gap } else { 0u64 }
+                if usable < 2 {
+                    return false
+                }
+                let rel = if y > rect.y { y - rect.y } else { 0u64 }
+                let first_h = if rel < 1 { 1 } else if rel > usable - 1 { usable - 1 } else { rel }
+                mut_ratio = (first_h * 10000u64) / usable
+            }
+            if mut_ratio < 500 { mut_ratio = 500 }
+            if mut_ratio > 9500 { mut_ratio = 9500 }
+            w.cells[idx].kind = .Split { axis, ratio_bp: mut_ratio, first, second }
+            w.relayout(rect)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Moves a floating pane's top-left corner to `(x, y)`, keeping its size and
+/// clamping it inside the window area.
+pub fn Window.move_float_to(mut w: Window, pane_id: u64, x: u64, y: u64) -> bool {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if !w.panes[idx].floating || w.panes[idx].pinned {
+        return false
+    }
+    let r = w.panes[idx].float_rect
+    let area = w.area
+    let nr = clamp_float_rect(Rect { x, y, width: r.width, height: r.height }, area)
+    let changed = nr.x != r.x || nr.y != r.y || nr.width != r.width || nr.height != r.height
+    w.panes[idx].float_rect = nr
+    changed
+}
+
+/// Nudges the active floating pane by `step` cells in `dir` using the
+/// keyboard move mode. Pinned floats stay fixed and the card is clamped to
+/// the terminal boundary on every step.
+pub fn Window.move_active_float(mut w: Window, dir: Direction, step: u64) -> bool {
+    let idx = match find_pane_index(w, w.active_pane) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if !w.panes[idx].floating || w.panes[idx].pinned {
+        return false
+    }
+    let r = clamp_float_rect(w.panes[idx].float_rect, w.area)
+    let area = w.area
+    let n = if step < 1 { 1 } else { step }
+    let nx = match dir {
+        Direction.Left => if r.x >= area.x + n { r.x - n } else { area.x },
+        Direction.Right => r.x + n,
+        Direction.Up => r.x,
+        Direction.Down => r.x,
+    }
+    let ny = match dir {
+        Direction.Up => if r.y >= area.y + n { r.y - n } else { area.y },
+        Direction.Down => r.y + n,
+        Direction.Left => r.y,
+        Direction.Right => r.y,
+    }
+    let nr = clamp_float_rect(Rect { x: nx, y: ny, width: r.width, height: r.height }, area)
+    let changed = nr.x != r.x || nr.y != r.y
+    w.panes[idx].float_rect = nr
+    changed
+}
+
+/// Resizes a floating pane by dragging the selected edges (bitmask: 1 left,
+/// 2 right, 4 top, 8 bottom). Opposite edges stay anchored; centralized
+/// minimum size and terminal bounds are enforced.
+pub fn Window.resize_float_edge(mut w: Window, pane_id: u64, edges: u8, x: u64, y: u64) -> bool {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if !w.panes[idx].floating || w.panes[idx].pinned || edges == 0u8 {
+        return false
+    }
+    let area = w.area
+    let r = clamp_float_rect(w.panes[idx].float_rect, area)
+    let mins = float_min_size(area)
+    let min_w = mins.0
+    let min_h = mins.1
+    let max_right = area.x + area.width
+    let max_bottom = area.y + area.height
+    let left_edge = r.x
+    let top_edge = r.y
+    let right_edge = r.x + r.width
+    let bottom_edge = r.y + r.height
+    if (edges & 1u8) != 0u8 {
+        let max_left = if right_edge > min_w { right_edge - min_w } else { area.x }
+        left_edge = if x < area.x { area.x } else if x > max_left { max_left } else { x }
+    }
+    if (edges & 2u8) != 0u8 {
+        let min_right = left_edge + min_w
+        right_edge = if x >= max_right { max_right } else if x + 1 < min_right { min_right } else { x + 1 }
+    }
+    if (edges & 4u8) != 0u8 {
+        let max_top = if bottom_edge > min_h { bottom_edge - min_h } else { area.y }
+        top_edge = if y < area.y { area.y } else if y > max_top { max_top } else { y }
+    }
+    if (edges & 8u8) != 0u8 {
+        let min_bottom = top_edge + min_h
+        bottom_edge = if y >= max_bottom { max_bottom } else if y + 1 < min_bottom { min_bottom } else { y + 1 }
+    }
+    if right_edge <= left_edge || bottom_edge <= top_edge {
+        return false
+    }
+    let nr = clamp_float_rect(Rect { x: left_edge, y: top_edge, width: right_edge - left_edge, height: bottom_edge - top_edge }, area)
+    let changed = nr.x != r.x || nr.y != r.y || nr.width != r.width || nr.height != r.height
+    w.panes[idx].float_rect = nr
+    changed
+}
+
+/// Resizes a floating pane, anchored at its current top-left corner, clamped
+/// inside the window area.
+pub fn Window.resize_float_to(mut w: Window, pane_id: u64, width: u64, height: u64) -> bool {
+    let idx = match find_pane_index(w, pane_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if !w.panes[idx].floating || w.panes[idx].pinned {
+        return false
+    }
+    let area = w.area
+    let r = clamp_float_rect(w.panes[idx].float_rect, area)
+    let mins = float_min_size(area)
+    let min_w = mins.0
+    let min_h = mins.1
+    let max_right = area.x + area.width
+    let max_bottom = area.y + area.height
+    let avail_w = if max_right > r.x { max_right - r.x } else { area.width }
+    let avail_h = if max_bottom > r.y { max_bottom - r.y } else { area.height }
+    let mut_w = if width < min_w { min_w } else { width }
+    let mut_h = if height < min_h { min_h } else { height }
+    if mut_w > avail_w { mut_w = avail_w }
+    if mut_h > avail_h { mut_h = avail_h }
+    if mut_w < min_w || mut_h < min_h {
+        return false
+    }
+    let nr = clamp_float_rect(Rect { x: r.x, y: r.y, width: mut_w, height: mut_h }, area)
+    let changed = nr.x != r.x || nr.y != r.y || nr.width != r.width || nr.height != r.height
+    w.panes[idx].float_rect = nr
+    changed
+}
+
+pub struct Session {
+    pub id: u64,
+    pub name: str,
+    pub cwd: str,
+    pub window_ids: Vec<u64>,
+    pub active_window: u64,
+}
+
+pub struct Display {
+    pub id: u64,
+    pub name: str,
+    pub cols: u64,
+    pub rows: u64,
+    pub session_id: u64,
+    pub window_id: u64,
+    pub lead_client: u64,
+}
+
+pub struct Client {
+    pub id: u64,
+    pub name: str,
+    pub session_id: u64,
+    pub display_id: u64,
+    pub view_window: u64,
+    pub cols: u64,
+    pub rows: u64,
+    pub role: Role,
+    pub mode: UiMode,
+    pub control: bool,
+    pub attached: bool,
+}
+
+pub struct Server {
+    pub next_id: u64,
+    pub sessions: Vec<Session>,
+    pub windows: Vec<Window>,
+    pub displays: Vec<Display>,
+    pub clients: Vec<Client>,
+    pub event_seq: u64,
+}
+
+pub fn Server.new() -> Server {
+    Server {
+        next_id: 1,
+        sessions: Vec.new<Session>(),
+        windows: Vec.new<Window>(),
+        displays: Vec.new<Display>(),
+        clients: Vec.new<Client>(),
+        event_seq: 0,
+    }
+}

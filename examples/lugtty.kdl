@@ -1,0 +1,81 @@
+// ~/.config/lugtty/lugtty.kdl
+// Minimal, typed configuration. Run `lugtty config check` to validate.
+
+// The default theme is transparent: canvas, panes, floats, menus and the
+// single-line status bar use the outer terminal's background unless you opt
+// into background rendering or set explicit colors below.
+theme "lug-dark" {                // "lug-dark", "lug-light" or "auto"
+    // transparent true            // default: do not paint forced backgrounds
+    // transparent false           // enable background rendering
+    // background "#101820"
+    // foreground "#dbe4ee"
+    // surface "#171f27"
+    // secondary "#8fa3b8"
+    // card "#131b22"
+    // overlay "#1b2733"
+    // selection "#25445c"
+    // selection-foreground "#ffffff"
+    // search "#5a4a14"
+    // search-current "#ffaa00"
+    // muted "#7d8da0"
+    // accent "#5fd7c4"
+    // accent-foreground "#081416"
+    // border "#2b3a47"
+    // border-active "#5fd7c4"
+    // success "#7ee787"
+    // warning "#f2c66d"
+    // error "#ff6b81"
+    // info "#7aa2f7"
+    border-style "rounded"         // "rounded", "square", "heavy", "ascii" or "none"
+    status-background false        // default: transparent status bar
+    // status-bg "#0d131a"
+    // status-foreground "#dbe4ee"
+    // status-accent "#5fd7c4"
+}
+
+leader "Alt+Space"                 // opens the visible Leader mode
+leader-timeout 1200                // ms after the first successful Leader action (0 = disabled)
+tmux-prefix "none"                 // e.g. "C-b" to open Leader mode with Ctrl-b too
+mouse true                         // click, drag, wheel UI + app mouse passthrough
+icons "nerd"                       // "nerd", "ascii" or "auto"; LUGTTY_ICONS overrides
+default-shell ""                   // empty = user's $SHELL (login shell), fallback /bin/sh
+scrollback 10000
+clipboard "osc52"                  // "osc52", "command" or "off"
+layouts-dir "~/.config/lugtty/layouts"
+
+// Single-line rounded-card status bar (mode · session · tabs · git · running · unread).
+// Includes Nerd Font icons by default; set icons "ascii" above for text tokens.
+status position="bottom"
+// status position="top"
+// status background=true foreground="#dbe4ee" accent="#5fd7c4"
+
+// Notifications: warnings/errors and program/task completions.
+// Internal toasts and history are shown in the multiplexer; system delivery
+// uses notify-send (Linux) / osascript (macOS) when available.
+notify {
+    enabled true
+    internal true
+    system false                   // set true to also emit desktop notifications
+    completion true                // notify when programs/commands finish
+    min-duration 5                 // seconds; shorter programs are not reported
+    duration 4                     // internal toast lifetime in seconds (0 = sticky)
+    history 20                     // retained notification entries
+    position "top-right"           // top-right | top-left | bottom-right | bottom-left
+}
+
+// Git context in the status bar for the active pane's working directory.
+git {
+    enabled true                   // show branch and dirty marker; hide outside repos
+    refresh 5                      // seconds between async probes (1..3600)
+}
+
+// Direct bindings are optional; leader-mode actions and the command palette
+// work without any of these.
+bind mode="normal" key="Alt+Left" action="pane.focus-left"
+bind mode="normal" key="Alt+Right" action="pane.focus-right"
+bind mode="normal" key="Alt+Up" action="pane.focus-up"
+bind mode="normal" key="Alt+Down" action="pane.focus-down"
+bind mode="normal" key="Alt+h" action="pane.focus-left"
+bind mode="normal" key="Alt+j" action="pane.focus-down"
+bind mode="normal" key="Alt+k" action="pane.focus-up"
+bind mode="normal" key="Alt+l" action="pane.focus-right"

@@ -1,0 +1,1074 @@
+namespace lugtty.keys
+
+// Configurable key map and terminal input decoder. Sequences are raw bytes
+// (including ESC) so normal-mode matching can scan a client's input stream
+// without losing bytes meant for the pane's program.
+
+@derive(Eq, Copy)
+pub enum Action {
+    None,
+    ModeNormal,
+    ModeLug,
+    ModeResize,
+    ModeScroll,
+    ModeSearch,
+    ModeLock,
+    PaneSplitColumns,
+    PaneSplitRows,
+    PaneFocusLeft,
+    PaneFocusRight,
+    PaneFocusUp,
+    PaneFocusDown,
+    PaneNext,
+    PanePrev,
+    PaneClose,
+    PaneZoom,
+    PaneFloat,
+    PaneTile,
+    PanePin,
+    PaneHide,
+    PaneRaise,
+    PaneModal,
+    PaneResizeLeft,
+    PaneResizeRight,
+    PaneResizeUp,
+    PaneResizeDown,
+    WindowNew,
+    WindowClose,
+    WindowNext,
+    WindowPrev,
+    WindowSelect(u64),
+    SessionManager,
+    SessionNew,
+    SessionDetach,
+    CommandPalette,
+    CommandPrompt,
+    RenameWindow,
+    RenamePane,
+    Help,
+}
+
+pub fn Action.from_name(name: str) -> Option<Action> {
+    if name == "mode.normal" || name == "mode.exit" {
+        return .Some(Action.ModeNormal)
+    } else if name == "mode.lug" || name == "mode.leader" {
+        return .Some(Action.ModeLug)
+    } else if name == "mode.resize" {
+        return .Some(Action.ModeResize)
+    } else if name == "mode.scroll" || name == "mode.copy" {
+        return .Some(Action.ModeScroll)
+    } else if name == "mode.search" {
+        return .Some(Action.ModeSearch)
+    } else if name == "mode.lock" {
+        return .Some(Action.ModeLock)
+    } else if name == "pane.split-columns" || name == "pane.split-vertical" || name == "pane.split-right" {
+        return .Some(Action.PaneSplitColumns)
+    } else if name == "pane.split-rows" || name == "pane.split-horizontal" || name == "pane.split-down" {
+        return .Some(Action.PaneSplitRows)
+    } else if name == "pane.focus-left" {
+        return .Some(Action.PaneFocusLeft)
+    } else if name == "pane.focus-right" {
+        return .Some(Action.PaneFocusRight)
+    } else if name == "pane.focus-up" {
+        return .Some(Action.PaneFocusUp)
+    } else if name == "pane.focus-down" {
+        return .Some(Action.PaneFocusDown)
+    } else if name == "pane.next" {
+        return .Some(Action.PaneNext)
+    } else if name == "pane.prev" {
+        return .Some(Action.PanePrev)
+    } else if name == "pane.close" || name == "pane.kill" {
+        return .Some(Action.PaneClose)
+    } else if name == "pane.zoom" || name == "pane.fullscreen" {
+        return .Some(Action.PaneZoom)
+    } else if name == "pane.float" {
+        return .Some(Action.PaneFloat)
+    } else if name == "pane.tile" {
+        return .Some(Action.PaneTile)
+    } else if name == "pane.pin" {
+        return .Some(Action.PanePin)
+    } else if name == "pane.hide" {
+        return .Some(Action.PaneHide)
+    } else if name == "pane.raise" {
+        return .Some(Action.PaneRaise)
+    } else if name == "pane.modal" {
+        return .Some(Action.PaneModal)
+    } else if name == "pane.resize-left" || name.starts_with("pane.resize-left-") {
+        return .Some(Action.PaneResizeLeft)
+    } else if name == "pane.resize-right" || name.starts_with("pane.resize-right-") {
+        return .Some(Action.PaneResizeRight)
+    } else if name == "pane.resize-up" || name.starts_with("pane.resize-up-") {
+        return .Some(Action.PaneResizeUp)
+    } else if name == "pane.resize-down" || name.starts_with("pane.resize-down-") {
+        return .Some(Action.PaneResizeDown)
+    } else if name == "window.new" || name == "tab.new" {
+        return .Some(Action.WindowNew)
+    } else if name == "window.close" || name == "tab.close" {
+        return .Some(Action.WindowClose)
+    } else if name == "window.next" || name == "tab.next" {
+        return .Some(Action.WindowNext)
+    } else if name == "window.prev" || name == "tab.prev" {
+        return .Some(Action.WindowPrev)
+    } else if name == "window.menu" || name == "tab.menu" || name == "session.menu" || name == "session.manager" || name == "layout.menu" {
+        return .Some(Action.SessionManager)
+    } else if name == "window.rename" || name == "tab.rename" {
+        return .Some(Action.RenameWindow)
+    } else if name == "session.new" {
+        return .Some(Action.SessionNew)
+    } else if name == "session.detach" {
+        return .Some(Action.SessionDetach)
+    } else if name == "layout.menu" {
+        return .Some(Action.SessionManager)
+    } else if name == "command.palette" {
+        return .Some(Action.CommandPalette)
+    } else if name == "command.prompt" {
+        return .Some(Action.CommandPrompt)
+    } else if name == "pane.rename" {
+        return .Some(Action.RenamePane)
+    } else if name == "help" {
+        return .Some(Action.Help)
+    } else if name.starts_with("window.select-") {
+        let tail = name["window.select-".len()..]
+        let n = parse_small_u64(tail) ?? 0
+        if n >= 1 && n <= 99 {
+            return .Some(Action.WindowSelect(n))
+        }
+    } else if name.starts_with("tab.select-") {
+        let tail = name["tab.select-".len()..]
+        let n = parse_small_u64(tail) ?? 0
+        if n >= 1 && n <= 99 {
+            return .Some(Action.WindowSelect(n))
+        }
+    }
+    .None
+}
+
+pub fn Action.name(a: Action) -> str {
+    match a {
+        Action.None => "none",
+        Action.ModeNormal => "mode.normal",
+        Action.ModeLug => "mode.lug",
+        Action.ModeResize => "mode.resize",
+        Action.ModeScroll => "mode.scroll",
+        Action.ModeSearch => "mode.search",
+        Action.ModeLock => "mode.lock",
+        Action.PaneSplitColumns => "pane.split-columns",
+        Action.PaneSplitRows => "pane.split-rows",
+        Action.PaneFocusLeft => "pane.focus-left",
+        Action.PaneFocusRight => "pane.focus-right",
+        Action.PaneFocusUp => "pane.focus-up",
+        Action.PaneFocusDown => "pane.focus-down",
+        Action.PaneNext => "pane.next",
+        Action.PanePrev => "pane.prev",
+        Action.PaneClose => "pane.close",
+        Action.PaneZoom => "pane.zoom",
+        Action.PaneFloat => "pane.float",
+        Action.PaneTile => "pane.tile",
+        Action.PanePin => "pane.pin",
+        Action.PaneHide => "pane.hide",
+        Action.PaneRaise => "pane.raise",
+        Action.PaneModal => "pane.modal",
+        Action.PaneResizeLeft => "pane.resize-left",
+        Action.PaneResizeRight => "pane.resize-right",
+        Action.PaneResizeUp => "pane.resize-up",
+        Action.PaneResizeDown => "pane.resize-down",
+        Action.WindowNew => "window.new",
+        Action.WindowClose => "window.close",
+        Action.WindowNext => "window.next",
+        Action.WindowPrev => "window.prev",
+        Action.SessionManager => "session.manager",
+        Action.WindowSelect(_) => "window.select",
+        Action.SessionNew => "session.new",
+        Action.SessionDetach => "session.detach",
+        Action.CommandPalette => "command.palette",
+        Action.CommandPrompt => "command.prompt",
+        Action.RenameWindow => "window.rename",
+        Action.RenamePane => "pane.rename",
+        Action.Help => "help",
+    }
+}
+
+@derive(Eq, Copy)
+pub enum Key {
+    Text(u8),
+    Ctrl(u8),
+    Alt(u8),
+    Enter,
+    Escape,
+    Backspace,
+    Tab,
+    BackTab,
+    Up,
+    Down,
+    Left,
+    Right,
+    AltUp,
+    AltDown,
+    AltLeft,
+    AltRight,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Delete,
+    Insert,
+    F(u8),
+    Unknown,
+}
+
+@derive(Eq, Copy)
+pub struct ParsedKey {
+    pub key: Key,
+    pub used: u64,
+}
+
+@derive(Eq, Copy)
+pub enum MouseButtonKind {
+    Left,
+    Middle,
+    Right,
+    None,
+    WheelUp,
+    WheelDown,
+    WheelLeft,
+    WheelRight,
+}
+
+@derive(Eq, Copy)
+pub enum MouseActionKind {
+    Press,
+    Release,
+    Move,
+}
+
+@derive(Eq, Copy)
+pub struct MouseInput {
+    pub button: MouseButtonKind,
+    pub action: MouseActionKind,
+    pub x: u64,
+    pub y: u64,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+@derive(Eq, Copy)
+pub struct ParsedMouse {
+    pub input: MouseInput,
+    pub used: u64,
+}
+
+pub fn looks_like_mouse(data: [u8]) -> bool {
+    data.len >= 3 && data[0] == 27u8 && data[1] == 91u8 && data[2] == 60u8
+}
+
+pub struct Binding {
+    pub mode: str,
+    pub key: str,
+    pub seq: str,
+    pub action: Action,
+}
+
+/// Built-in bindings plus the user's `bind` entries. Mode sequences are
+/// matched in order; later entries win on the same sequence.
+pub struct KeyMap {
+    pub leader: str,
+    pub leader_seq: str,
+    pub prefix_seq: str,
+    pub normal: Vec<Binding>,
+    pub resize: Vec<Binding>,
+    pub move_bindings: Vec<Binding>,
+    pub lug: Vec<Binding>,
+}
+
+priv fn parse_small_u64(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 3 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let ly = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if lx != ly {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a = s.byte(i)
+        let b = prefix.byte(i)
+        let la = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn arrow_sequence(mut out: std.bytes.Bytes, final: u8, mod_code: u64) -> str {
+    out.push_str("\u{1b}[")
+    if mod_code <= 1 {
+        out.push_byte(final)
+    } else {
+        out.push_str("1;")
+        out.push_u64(mod_code)
+        out.push_byte(final)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fkey_token(idx: u64) -> u64 {
+    match idx {
+        5 => 15,
+        6 => 17,
+        7 => 18,
+        8 => 19,
+        9 => 20,
+        10 => 21,
+        11 => 23,
+        12 => 24,
+        _ => 0,
+    }
+}
+
+priv fn modifier_code(shift: bool, alt: bool, ctrl: bool) -> u64 {
+    let code: u64 = 1
+    if shift { code += 1 }
+    if alt { code += 2 }
+    if ctrl { code += 4 }
+    code
+}
+
+priv fn function_key(name: str, mod_code: u64) -> Option<str> {
+    let idx: u64 = match name {
+        "F1" | "f1" => 1,
+        "F2" | "f2" => 2,
+        "F3" | "f3" => 3,
+        "F4" | "f4" => 4,
+        "F5" | "f5" => 5,
+        "F6" | "f6" => 6,
+        "F7" | "f7" => 7,
+        "F8" | "f8" => 8,
+        "F9" | "f9" => 9,
+        "F10" | "f10" => 10,
+        "F11" | "f11" => 11,
+        "F12" | "f12" => 12,
+        _ => return .None,
+    }
+    let b = std.bytes.Bytes.new()
+    if mod_code <= 1 {
+        if idx <= 4 {
+            b.push_str("\u{1b}O")
+            b.push_byte((80 + idx).to_u8())
+        } else {
+            b.push_str("\u{1b}[")
+            b.push_u64(fkey_token(idx))
+            b.push_byte(126)
+        }
+    } else {
+        if idx <= 4 {
+            b.push_str("\u{1b}[1;")
+            b.push_u64(mod_code)
+            b.push_byte((80 + idx).to_u8())
+        } else {
+            b.push_str("\u{1b}[")
+            b.push_u64(fkey_token(idx))
+            b.push_byte(59)
+            b.push_u64(mod_code)
+            b.push_byte(126)
+        }
+    }
+    .Some(b.to_str() ?? "")
+}
+
+/// Encodes a key notation such as `Alt+Space`, `C-Space`, `Alt+Left`,
+/// `Shift+Tab`, `|`, or `F5` into the bytes a terminal sends.
+pub fn spec_bytes(spec: str) -> Option<str> {
+    if spec.len() == 0 {
+        return .None
+    }
+    let parts = spec.split("+")
+    let key_name = parts[parts.len() - 1].trim()
+    let shift = false
+    let alt = false
+    let ctrl = false
+    if parts.len() > 1 {
+        for i in 0..parts.len() - 1 {
+            let m = parts[i].trim()
+            if eq_ignore_case(m, "C") || eq_ignore_case(m, "Ctrl") || eq_ignore_case(m, "Control") {
+                ctrl = true
+            } else if eq_ignore_case(m, "A") || eq_ignore_case(m, "Alt") || eq_ignore_case(m, "M") || eq_ignore_case(m, "Meta") {
+                alt = true
+            } else if eq_ignore_case(m, "S") || eq_ignore_case(m, "Shift") {
+                shift = true
+            } else {
+                return .None
+            }
+        }
+    } else {
+        // Also accept tmux-style hyphen notation: C-Space, C-a, Alt-Left.
+        let rest = spec.trim().clone()
+        let changed = true
+        while changed {
+            changed = false
+            if starts_with_ci(rest, "control-") {
+                ctrl = true
+                rest = rest[8..].clone()
+                changed = true
+            } else if starts_with_ci(rest, "ctrl-") {
+                ctrl = true
+                rest = rest[5..].clone()
+                changed = true
+            } else if starts_with_ci(rest, "c-") {
+                ctrl = true
+                rest = rest[2..].clone()
+                changed = true
+            } else if starts_with_ci(rest, "meta-") {
+                alt = true
+                rest = rest[5..].clone()
+                changed = true
+            } else if starts_with_ci(rest, "alt-") {
+                alt = true
+                rest = rest[4..].clone()
+                changed = true
+            } else if starts_with_ci(rest, "m-") {
+                alt = true
+                rest = rest[2..].clone()
+                changed = true
+            } else if starts_with_ci(rest, "shift-") {
+                shift = true
+                rest = rest[6..].clone()
+                changed = true
+            } else if starts_with_ci(rest, "s-") {
+                shift = true
+                rest = rest[2..].clone()
+                changed = true
+            }
+        }
+        key_name = rest
+    }
+    let b = std.bytes.Bytes.new()
+    let mod_code = modifier_code(shift, alt, ctrl)
+    if key_name == "Space" || key_name == "space" || key_name == "SPACE" {
+        if ctrl && !alt && !shift {
+            b.push_byte(0)
+            return .Some(b.to_str() ?? "")
+        }
+        if alt && !ctrl {
+            b.push_byte(27)
+            b.push_byte(32)
+            return .Some(b.to_str() ?? "")
+        }
+        if ctrl {
+            return .None
+        }
+        b.push_byte(32)
+        return .Some(b.to_str() ?? "")
+    }
+    if eq_ignore_case(key_name, "Enter") || eq_ignore_case(key_name, "Return") {
+        if alt { b.push_byte(27) }
+        b.push_byte(13)
+        return .Some(b.to_str() ?? "")
+    }
+    if eq_ignore_case(key_name, "Tab") {
+        if shift {
+            b.push_str("\u{1b}[Z")
+        } else if alt {
+            b.push_byte(27)
+            b.push_byte(9)
+        } else {
+            b.push_byte(9)
+        }
+        return .Some(b.to_str() ?? "")
+    }
+    if eq_ignore_case(key_name, "Esc") || eq_ignore_case(key_name, "Escape") {
+        b.push_byte(27)
+        return .Some(b.to_str() ?? "")
+    }
+    if eq_ignore_case(key_name, "Backspace") || eq_ignore_case(key_name, "BS") {
+        b.push_byte(127)
+        return .Some(b.to_str() ?? "")
+    }
+    if eq_ignore_case(key_name, "Up") || eq_ignore_case(key_name, "Down") ||
+       eq_ignore_case(key_name, "Left") || eq_ignore_case(key_name, "Right") {
+        let final: u8 = if eq_ignore_case(key_name, "Up") {
+            65
+        } else if eq_ignore_case(key_name, "Down") {
+            66
+        } else if eq_ignore_case(key_name, "Right") {
+            67
+        } else {
+            68
+        }
+        if shift || alt || ctrl {
+            return .Some(arrow_sequence(mut b, final, mod_code))
+        }
+        b.push_str("\u{1b}[")
+        b.push_byte(final)
+        return .Some(b.to_str() ?? "")
+    }
+    if eq_ignore_case(key_name, "Home") || eq_ignore_case(key_name, "End") ||
+       eq_ignore_case(key_name, "PageUp") || eq_ignore_case(key_name, "PgUp") ||
+       eq_ignore_case(key_name, "PageDown") || eq_ignore_case(key_name, "PgDn") ||
+       eq_ignore_case(key_name, "Delete") || eq_ignore_case(key_name, "Del") ||
+       eq_ignore_case(key_name, "Insert") || eq_ignore_case(key_name, "Ins") {
+        let token: u64 = if eq_ignore_case(key_name, "Home") {
+            1
+        } else if eq_ignore_case(key_name, "Insert") || eq_ignore_case(key_name, "Ins") {
+            2
+        } else if eq_ignore_case(key_name, "Delete") || eq_ignore_case(key_name, "Del") {
+            3
+        } else if eq_ignore_case(key_name, "End") {
+            4
+        } else if eq_ignore_case(key_name, "PageUp") || eq_ignore_case(key_name, "PgUp") {
+            5
+        } else {
+            6
+        }
+        b.push_str("\u{1b}[")
+        b.push_u64(token)
+        if mod_code > 1 {
+            b.push_byte(59)
+            b.push_u64(mod_code)
+        }
+        b.push_byte(126)
+        return .Some(b.to_str() ?? "")
+    }
+    match function_key(key_name, mod_code) {
+        .Some(fseq) => return .Some(fseq),
+        .None => (),
+    }
+    // A single key character.
+    if key_name.len() != 1 {
+        return .None
+    }
+    let ch = key_name.byte(0)
+    if ch >= 97 && ch <= 122 && shift {
+        ch = ch - 32
+    }
+    if ctrl {
+        if alt {
+            b.push_byte(27)
+        }
+        if ch >= 65 && ch <= 90 {
+            ch = ch + 32
+        }
+        if ch >= 97 && ch <= 122 {
+            b.push_byte(ch - 96)
+        } else if ch == 32 {
+            b.push_byte(0)
+        } else if ch == 91 {
+            b.push_byte(27)
+        } else if ch == 92 {
+            b.push_byte(28)
+        } else if ch == 93 {
+            b.push_byte(29)
+        } else if ch == 94 {
+            b.push_byte(30)
+        } else if ch == 95 {
+            b.push_byte(31)
+        } else {
+            return .None
+        }
+        return .Some(b.to_str() ?? "")
+    }
+    if alt {
+        b.push_byte(27)
+    }
+    b.push_byte(ch)
+    .Some(b.to_str() ?? "")
+}
+
+pub fn starts_with_bytes(data: [u8], seq: str) -> bool {
+    if data.len < seq.len() {
+        return false
+    }
+    for i in 0..seq.len() {
+        if data[i] != seq.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn equals_bytes(data: [u8], offset: u64, seq: str) -> bool {
+    if offset + seq.len() > data.len {
+        return false
+    }
+    for i in 0..seq.len() {
+        if data[offset + i] != seq.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `data` is a strict prefix of `seq` (more bytes should arrive).
+pub fn is_partial_prefix(data: [u8], seq: str) -> bool {
+    if data.len == 0 || data.len >= seq.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != seq.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `data` matches the sequence exactly or is a valid prefix.
+pub fn could_match(data: [u8], seq: str) -> bool {
+    if seq.len() == 0 {
+        return false
+    }
+    let n = if data.len < seq.len() { data.len } else { seq.len() }
+    for i in 0..n {
+        if data[i] != seq.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Binding.new(mode: str, key: str, seq: str, action: Action) -> Binding {
+    Binding { mode: mode.clone(), key: key.clone(), seq: seq.clone(), action }
+}
+
+priv fn add_binding(mut map: KeyMap, mode: str, key: str, action: Action) {
+    let seq = spec_bytes(key) ?? ""
+    if seq.len() == 0 {
+        return
+    }
+    let binding = Binding.new(mode, key, seq, action)
+    if mode == "normal" {
+        map.normal.push(binding)
+    } else if mode == "resize" {
+        map.resize.push(binding)
+    } else if mode == "move" {
+        map.move_bindings.push(binding)
+    } else if mode == "lug" {
+        map.lug.push(binding)
+    }
+}
+
+pub fn KeyMap.new(cfg: lugtty.config.Config) -> KeyMap {
+    let leader = if cfg.leader.len() > 0 { cfg.leader.clone() } else { "Alt+Space" }
+    let leader_seq = spec_bytes(leader) ?? "\u{1b} "
+    let prefix_seq = if cfg.tmux_prefix != "none" && cfg.tmux_prefix.len() > 0 {
+        spec_bytes(cfg.tmux_prefix) ?? ""
+    } else {
+        ""
+    }
+    let map = KeyMap {
+        leader: leader,
+        leader_seq,
+        prefix_seq,
+        normal: Vec.new<Binding>(),
+        resize: Vec.new<Binding>(),
+        move_bindings: Vec.new<Binding>(),
+        lug: Vec.new<Binding>(),
+    }
+    add_binding(mut map, "normal", "Alt+Left", Action.PaneFocusLeft)
+    add_binding(mut map, "normal", "Alt+Right", Action.PaneFocusRight)
+    add_binding(mut map, "normal", "Alt+Up", Action.PaneFocusUp)
+    add_binding(mut map, "normal", "Alt+Down", Action.PaneFocusDown)
+    // Some terminals encode modified arrows without the leading 1.
+    add_raw_binding(mut map, "normal", "ESC[3D", Action.PaneFocusLeft)
+    add_raw_binding(mut map, "normal", "ESC[3C", Action.PaneFocusRight)
+    add_raw_binding(mut map, "normal", "ESC[3A", Action.PaneFocusUp)
+    add_raw_binding(mut map, "normal", "ESC[3B", Action.PaneFocusDown)
+    add_binding(mut map, "normal", "Alt+1", Action.WindowSelect(1))
+    add_binding(mut map, "normal", "Alt+2", Action.WindowSelect(2))
+    add_binding(mut map, "normal", "Alt+3", Action.WindowSelect(3))
+    add_binding(mut map, "normal", "Alt+4", Action.WindowSelect(4))
+    add_binding(mut map, "normal", "Alt+5", Action.WindowSelect(5))
+    add_binding(mut map, "normal", "Alt+6", Action.WindowSelect(6))
+    add_binding(mut map, "normal", "Alt+7", Action.WindowSelect(7))
+    add_binding(mut map, "normal", "Alt+8", Action.WindowSelect(8))
+    add_binding(mut map, "normal", "Alt+9", Action.WindowSelect(9))
+    add_binding(mut map, "resize", "Left", Action.PaneResizeLeft)
+    add_binding(mut map, "resize", "Right", Action.PaneResizeRight)
+    add_binding(mut map, "resize", "Up", Action.PaneResizeUp)
+    add_binding(mut map, "resize", "Down", Action.PaneResizeDown)
+    add_binding(mut map, "resize", "h", Action.PaneResizeLeft)
+    add_binding(mut map, "resize", "j", Action.PaneResizeDown)
+    add_binding(mut map, "resize", "k", Action.PaneResizeUp)
+    add_binding(mut map, "resize", "l", Action.PaneResizeRight)
+    add_binding(mut map, "resize", "Enter", Action.ModeNormal)
+    add_binding(mut map, "resize", "Esc", Action.ModeNormal)
+    add_binding(mut map, "lug", "Ctrl+Space", Action.ModeNormal)
+    add_binding(mut map, "lug", "Esc", Action.ModeNormal)
+    for i in 0..cfg.bindings.len() {
+        match cfg.bindings.get_view(i) {
+            .Some(b) => {
+                match Action.from_name(b.action) {
+                    .Some(action) => add_binding(mut map, b.mode, b.key, action),
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+    map
+}
+
+priv fn add_raw_binding(mut map: KeyMap, mode: str, key: str, action: Action) {
+    let seq = if key == "ESC[3D" {
+        "\u{1b}[3D"
+    } else if key == "ESC[3C" {
+        "\u{1b}[3C"
+    } else if key == "ESC[3A" {
+        "\u{1b}[3A"
+    } else if key == "ESC[3B" {
+        "\u{1b}[3B"
+    } else {
+        ""
+    }
+    if seq.len() == 0 {
+        return
+    }
+    let binding = Binding.new(mode, key, seq, action)
+    if mode == "normal" {
+        map.normal.push(binding)
+    }
+}
+
+/// Finds the longest matching binding at the start of `data`.
+/// Returns (action, consumed, needs_more). `action` is None when no binding
+/// matches; `needs_more` is true when the bytes are a prefix of a binding.
+@derive(Copy)
+pub struct MatchResult {
+    pub action: Action,
+    pub consumed: u64,
+    pub needs_more: bool,
+}
+
+priv fn match_bindings(bindings: [Binding], data: [u8]) -> MatchResult {
+    let best = Action.None
+    let best_len: u64 = 0
+    let partial = false
+    for i in 0..bindings.len {
+        let b = bindings[i]
+        if starts_with_bytes(data, b.seq) {
+            if b.seq.len() >= best_len {
+                best = b.action
+                best_len = b.seq.len()
+            }
+        } else if is_partial_prefix(data, b.seq) {
+            partial = true
+        }
+    }
+    MatchResult { action: best, consumed: best_len, needs_more: best_len == 0 && partial }
+}
+
+pub fn KeyMap.match_binding(km: KeyMap, mode: str, data: [u8]) -> MatchResult {
+    if mode == "normal" {
+        match_bindings(km.normal.view_of(), data)
+    } else if mode == "resize" {
+        match_bindings(km.resize.view_of(), data)
+    } else if mode == "move" {
+        match_bindings(km.move_bindings.view_of(), data)
+    } else if mode == "lug" {
+        match_bindings(km.lug.view_of(), data)
+    } else {
+        MatchResult { action: Action.None, consumed: 0, needs_more: false }
+    }
+}
+
+/// True if any leader/prefix/custom sequence starts with `data` as an incomplete token.
+pub fn KeyMap.needs_more_normal(km: KeyMap, data: [u8]) -> bool {
+    if is_partial_prefix(data, km.leader_seq) {
+        return true
+    }
+    if km.prefix_seq.len() > 0 && is_partial_prefix(data, km.prefix_seq) {
+        return true
+    }
+    for i in 0..km.normal.len() {
+        if is_partial_prefix(data, km.normal[i].seq) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn KeyMap.match_leader(km: KeyMap, data: [u8]) -> Option<u64> {
+    if starts_with_bytes(data, km.leader_seq) {
+        return .Some(km.leader_seq.len())
+    }
+    if km.prefix_seq.len() > 0 && starts_with_bytes(data, km.prefix_seq) {
+        return .Some(km.prefix_seq.len())
+    }
+    .None
+}
+
+/// Decodes one key from raw terminal input. Returns None when more bytes are
+/// needed (lone ESC or incomplete CSI/SS3 sequence).
+pub fn parse_key(data: [u8]) -> Option<ParsedKey> {
+    if data.len == 0 {
+        return .None
+    }
+    let b0 = data[0]
+    if b0 == 27 {
+        if data.len == 1 {
+            return .None
+        }
+        let b1 = data[1]
+        if b1 == 91 {
+            // CSI: ESC [ ... final
+            let i: u64 = 2
+            let final_idx: u64 = 0
+            let found = false
+            while i < data.len && i < 64 {
+                let b = data[i]
+                if b >= 0x40 && b <= 0x7e {
+                    final_idx = i
+                    found = true
+                    break
+                }
+                if !(b >= 0x20 && b <= 0x3f) {
+                    break
+                }
+                i += 1
+            }
+            if !found {
+                if data.len >= 64 || (i < data.len && !(data[i] >= 0x20 && data[i] <= 0x7e)) {
+                    return .Some(ParsedKey { key: .Unknown, used: i + 1 })
+                }
+                return .None
+            }
+            let fin = data[final_idx]
+            let used = final_idx + 1
+            let param_len = final_idx - 2
+            let p0: u8 = if param_len >= 1 { data[2] } else { 0 }
+            let p1: u8 = if param_len >= 2 { data[3] } else { 0 }
+            let p2: u8 = if param_len >= 3 { data[4] } else { 0 }
+            let alt_prefix = param_len >= 3 && p0 == 49 && p1 == 59 && p2 == 51
+            let bare_alt = param_len == 1 && p0 == 51
+            if fin == 65 {
+                let key: Key = if alt_prefix { .AltUp } else { .Up }
+                return .Some(ParsedKey { key, used })
+            } else if fin == 66 {
+                let key: Key = if alt_prefix { .AltDown } else { .Down }
+                return .Some(ParsedKey { key, used })
+            } else if fin == 67 {
+                let key: Key = if alt_prefix || bare_alt { .AltRight } else { .Right }
+                return .Some(ParsedKey { key, used })
+            } else if fin == 68 {
+                let key: Key = if alt_prefix || bare_alt { .AltLeft } else { .Left }
+                return .Some(ParsedKey { key, used })
+            } else if fin == 90 {
+                return .Some(ParsedKey { key: .BackTab, used })
+            } else if fin == 72 {
+                return .Some(ParsedKey { key: .Home, used })
+            } else if fin == 70 {
+                return .Some(ParsedKey { key: .End, used })
+            } else if fin == 126 {
+                let n = parse_param(data, 2, final_idx)
+                let key: Key = if n == 1 || n == 7 {
+                    .Home
+                } else if n == 2 {
+                    .Insert
+                } else if n == 3 {
+                    .Delete
+                } else if n == 4 || n == 8 {
+                    .End
+                } else if n == 5 {
+                    .PageUp
+                } else if n == 6 {
+                    .PageDown
+                } else if n >= 11 && n <= 15 {
+                    .F((n - 10).to_u8())
+                } else if n >= 17 && n <= 21 {
+                    .F((n - 11).to_u8())
+                } else if n == 23 {
+                    .F(11)
+                } else if n == 24 {
+                    .F(12)
+                } else {
+                    .Unknown
+                }
+                return .Some(ParsedKey { key, used })
+            }
+            return .Some(ParsedKey { key: .Unknown, used })
+        }
+        if b1 == 79 {
+            if data.len < 3 {
+                return .None
+            }
+            let b2 = data[2]
+            let key: Key = if b2 == 65 {
+                .Up
+            } else if b2 == 66 {
+                .Down
+            } else if b2 == 67 {
+                .Right
+            } else if b2 == 68 {
+                .Left
+            } else if b2 == 72 {
+                .Home
+            } else if b2 == 70 {
+                .End
+            } else if b2 >= 80 && b2 <= 83 {
+                .F(b2 - 79)
+            } else {
+                .Unknown
+            }
+            return .Some(ParsedKey { key, used: 3 })
+        }
+        return .Some(ParsedKey { key: .Alt(b1), used: 2 })
+    }
+    if b0 == 13 || b0 == 10 {
+        return .Some(ParsedKey { key: .Enter, used: 1 })
+    }
+    if b0 == 9 {
+        return .Some(ParsedKey { key: .Tab, used: 1 })
+    }
+    if b0 == 127 {
+        return .Some(ParsedKey { key: .Backspace, used: 1 })
+    }
+    if b0 == 0 {
+        return .Some(ParsedKey { key: .Ctrl(32), used: 1 })
+    }
+    if b0 >= 1 && b0 <= 26 {
+        return .Some(ParsedKey { key: .Ctrl(b0 + 96), used: 1 })
+    }
+    if b0 >= 32 && b0 <= 126 {
+        return .Some(ParsedKey { key: .Text(b0), used: 1 })
+    }
+    // UTF-8 scalar: consume it and report Unknown so raw bytes can still be
+    // forwarded in Normal mode while modal UI ignores it.
+    let len: u64 = if b0 >= 0xf0 {
+        4
+    } else if b0 >= 0xe0 {
+        3
+    } else if b0 >= 0xc0 {
+        2
+    } else {
+        1
+    }
+    if data.len < len {
+        return .None
+    }
+    .Some(ParsedKey { key: .Unknown, used: len })
+}
+
+priv fn parse_param(data: [u8], start: u64, end: u64) -> u64 {
+    let value: u64 = 0
+    for i in start..end {
+        let b = data[i]
+        if b >= 48 && b <= 57 {
+            value = value * 10 + (b - 48).to_u64()
+        } else {
+            break
+        }
+    }
+    value
+}
+
+/// Parses an SGR mouse report (`ESC [ < Cb ; Cx ; Cy M` or `m`). Returns
+/// None when the sequence is incomplete so the caller can wait for more
+/// bytes. Coordinates are converted to 0-based cell positions.
+pub fn parse_mouse(data: [u8]) -> Option<ParsedMouse> {
+    if data.len < 6 || !looks_like_mouse(data) {
+        return .None
+    }
+    let i: u64 = 3
+    let cb: u64 = 0
+    let cx: u64 = 0
+    let cy: u64 = 0
+    let field: u64 = 0
+    let acc: u64 = 0
+    let seen: u64 = 0
+    let final_char: u8 = 0u8
+    let found = false
+    while i < data.len && i < 64 {
+        let b = data[i]
+        if b >= 48 && b <= 57 {
+            if acc < 1_000_000u64 {
+                acc = acc * 10 + (b - 48).to_u64()
+            }
+            seen += 1
+        } else if b == 59 {
+            if field == 0 { cb = acc } else if field == 1 { cx = acc } else { cy = acc }
+            field += 1
+            acc = 0
+            seen += 1
+        } else if b == 77 || b == 109 {
+            if field == 2 { cy = acc } else if field == 1 { cx = acc } else { cb = acc }
+            final_char = b
+            found = true
+            i += 1
+            break
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if !found || seen == 0 || final_char == 0u8 {
+        if data.len >= 64 {
+            return .None
+        }
+        return .None
+    }
+    let release = final_char == 109u8
+    let motion = (cb & 32u64) != 0u64
+    let wheel = (cb & 64u64) != 0u64
+    let low = cb & 3u64
+    let button: MouseButtonKind = if wheel {
+        if low == 0u64 {
+            .WheelUp
+        } else if low == 1u64 {
+            .WheelDown
+        } else if low == 2u64 {
+            .WheelLeft
+        } else {
+            .WheelRight
+        }
+    } else if low == 0u64 {
+        .Left
+    } else if low == 1u64 {
+        .Middle
+    } else if low == 2u64 {
+        .Right
+    } else {
+        .None
+    }
+    let action: MouseActionKind = if release { .Release } else if motion { .Move } else { .Press }
+    let x = if cx > 0u64 { cx - 1u64 } else { 0u64 }
+    let y = if cy > 0u64 { cy - 1u64 } else { 0u64 }
+    .Some(ParsedMouse {
+        input: MouseInput {
+            button,
+            action,
+            x,
+            y,
+            shift: (cb & 4u64) != 0u64,
+            alt: (cb & 8u64) != 0u64,
+            ctrl: (cb & 16u64) != 0u64,
+        },
+        used: i,
+    })
+}

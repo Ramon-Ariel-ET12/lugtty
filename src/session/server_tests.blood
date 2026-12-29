@@ -1,0 +1,377 @@
+namespace lugtty.server_tests
+
+test "creates a session with a window, pane and display" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp/app")?
+    assert created.session != 0
+    assert created.window != created.session
+    assert s.sessions.len() == 1
+    assert s.windows.len() == 1
+    assert s.displays.len() == 1
+    assert s.windows[0].pane_count() == 1
+    assert s.sessions[0].active_window == created.window
+    let json = lugtty.server.state_json(s)
+    let doc = std.json.Doc.parse(json)?
+    let first = doc.root().get("sessions") ?? doc.root()
+    assert first.len() == 1
+}
+
+test "attaches and detaches clients with display leadership" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let c1 = lugtty.server.attach_client(mut s, "one", created.session, 120, 40)?
+    let c2 = lugtty.server.attach_client(mut s, "two", created.session, 80, 24)?
+    assert s.clients.len() == 2
+    assert s.displays[0].lead_client == c1
+    assert s.clients[0].cols == 120
+    assert lugtty.server.detach_client(mut s, c1)?
+    assert s.clients[0].attached == false
+    assert s.displays[0].lead_client == c2
+}
+
+test "protocol handle_line creates, splits, floats and closes panes" {
+    let s = lugtty.model.Server.new()
+    let line1 = lugtty.protocol.encode_request(1, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })
+    let r1 = lugtty.server.handle_line(mut s, line1)
+    assert r1.contains("\"id\":1")
+    assert r1.contains("\"result\"")
+    assert r1.contains("\"session\":")
+    assert s.sessions.len() == 1
+    assert s.windows.len() == 1
+
+    let split1 = lugtty.protocol.encode_request(2, .PaneSplit { pane: .None, axis: .Columns, ratio_bp: 6000, command: "cargo test", shell: "" })
+    let r2 = lugtty.server.handle_line(mut s, split1)
+    assert r2.contains("\"pane\"")
+    assert s.windows[0].pane_count() == 2
+    assert s.windows[0].active_pane != 0
+    assert s.windows[0].tiled_count() == 2
+
+    let focus = lugtty.protocol.encode_request(3, .PaneFocus { direction: .Left })
+    let r3 = lugtty.server.handle_line(mut s, focus)
+    assert r3.contains("\"result\"")
+    let focus_cmd = lugtty.protocol.decode_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"pane.focus\",\"params\":{\"direction\":\"right\"}}")?
+    let r4 = lugtty.server.handle_line(mut s, lugtty.protocol.encode_request(4, move focus_cmd.command))
+    assert r4.contains("\"result\"")
+
+    let float = lugtty.protocol.encode_request(5, .PaneFloat { pane: .None })
+    let r5 = lugtty.server.handle_line(mut s, float)
+    assert r5.contains("\"result\"")
+    assert s.windows[0].floating_count() == 1
+
+    let close = lugtty.protocol.encode_request(6, .PaneClose { pane: .None })
+    let r6 = lugtty.server.handle_line(mut s, close)
+    assert r6.contains("\"active\"")
+    // The active pane was converted to floating in place; closing it leaves the tiled pane.
+    assert s.windows[0].pane_count() == 1
+    assert s.windows[0].floating_count() == 0
+
+    let snapshot = lugtty.protocol.encode_request(7, .StateSnapshot)
+    let r7 = lugtty.server.handle_line(mut s, snapshot)
+    assert r7.contains("\"windows\"")
+    assert r7.contains("\"panes\"")
+    assert r7.contains("\"seq\"")
+}
+
+test "reports protocol errors with stable kinds" {
+    let s = lugtty.model.Server.new()
+    let bad = lugtty.server.handle_line(mut s, "not json")
+    assert bad.contains("\"id\":0")
+    assert bad.contains("\"kind\":\"bad_json\"")
+    let unknown = lugtty.server.handle_line(mut s, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"nope\",\"params\":{}}")
+    assert unknown.contains("\"id\":9")
+    assert unknown.contains("\"kind\":\"unknown_method\"")
+    let close_none = lugtty.protocol.encode_request(11, .PaneClose { pane: .None })
+    let none = lugtty.server.handle_line(mut s, close_none)
+    assert none.contains("\"kind\":\"not_found\"")
+}
+
+test "closing the last pane closes its tab and session" {
+    let s = lugtty.model.Server.new()
+    let _ = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let line = lugtty.protocol.encode_request(3, .PaneClose { pane: .None })
+    let response = lugtty.server.handle_line(mut s, line)
+    assert response.contains("\"closed_tab\":true")
+    assert response.contains("\"closed_session\":true")
+    assert s.sessions.len() == 0
+    assert s.windows.len() == 0
+}
+
+test "splitting with a command creates a command pane" {
+    let s = lugtty.model.Server.new()
+    let _created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let new_id = lugtty.server.split_pane(mut s, .None, .Rows, 5000, "cargo test")?
+    let idx = s.windows[0].pane_index(new_id) ?? 9
+    let p = s.windows[0].panes[idx]
+    assert p.kind == .Command
+    assert p.command == "cargo test"
+    assert p.title == "cargo test"
+    assert p.cwd == "/tmp"
+}
+
+test "window and tab operations manage tabs in a session" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let w2 = lugtty.server.create_window(mut s, .Some(created.session), "logs", "", "sleep 1")?
+    assert w2.window != created.window
+    assert s.sessions[0].window_ids.len() == 2
+    assert s.sessions[0].active_window == w2.window
+    let selected = lugtty.server.select_window(mut s, .Some(created.session), .None, .Some(1u64))?
+    assert selected == created.window
+    let next = lugtty.server.window_step(mut s, .Some(created.session), true)?
+    assert next == w2.window
+    let prev = lugtty.server.window_step(mut s, .Some(created.session), false)?
+    assert prev == created.window
+    let renamed = lugtty.server.rename_window(mut s, .Some(w2.window), "build")?
+    assert renamed == w2.window
+    let wi = lugtty.server.window_index(s, w2.window) ?? 99
+    assert s.windows[wi].name == "build"
+    let closed = lugtty.server.close_window(mut s, .Some(created.session), .Some(w2.window))?
+    assert closed.window == w2.window
+    assert closed.panes.len() == 1
+    assert s.sessions[0].window_ids.len() == 1
+    // Closing the last tab (even with one pane) is allowed and removes the session.
+    let last = lugtty.server.close_window(mut s, .Some(created.session), .Some(created.window))?
+    assert last.session_closed
+    assert last.panes.len() == 1
+    assert s.sessions.len() == 0
+}
+
+test "resize, zoom, focus-next and session rename work on live windows" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let _ = lugtty.server.split_pane(mut s, .Some(created.pane), .Columns, 5000, "")?
+    let left = lugtty.server.resize_pane(mut s, .None, .Left, 10u64)?
+    assert left
+    let zoomed = lugtty.server.toggle_zoom(mut s, .Some(created.pane))?
+    assert zoomed
+    let next = lugtty.server.focus_next_pane(mut s, .Some(created.session), true)?
+    assert next != 0
+    let renamed = lugtty.server.rename_session(mut s, .Some(created.session), "work")?
+    assert renamed == created.session
+    assert s.sessions[0].name == "work"
+    let removed = lugtty.server.kill_session(mut s, .Some(created.session))?
+    assert removed.session == created.session
+    assert removed.panes.len() == 2
+    assert s.sessions.len() == 0
+}
+
+test "declarative layout window creates splits, argv panes and floats" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let spec = lugtty.layout.parse("""
+layout "t" {
+    window "main" {
+        split axis="columns" ratio=50 {
+            pane title="a" {
+                run "printf" "hi"
+            }
+            pane title="b" {
+                run-shell "echo b"
+            }
+        }
+        float title="f" width="50%" height="30%" pinned=true {
+            run-shell "echo f"
+        }
+    }
+}
+""")?
+    let ws = spec.windows[0].clone()
+    let applied = lugtty.server.apply_layout_window(mut s, created.session, ws)?
+    assert applied.panes.len() == 3
+    let wi = lugtty.server.window_index(s, applied.window) ?? 99
+    assert s.windows[wi].name == "main"
+    assert s.windows[wi].pane_count() == 3
+    assert s.windows[wi].floating_count() == 1
+    assert s.sessions[0].active_window == applied.window
+    let aidx = s.windows[wi].pane_index(applied.panes[0]) ?? 99
+    let apane = s.windows[wi].panes[aidx]
+    assert apane.argv.len() == 2
+    assert apane.argv[0] == "printf"
+    assert apane.argv[1] == "hi"
+    let fidx = s.windows[wi].pane_index(applied.panes[2]) ?? 99
+    let fpane = s.windows[wi].panes[fidx]
+    assert fpane.floating
+    assert fpane.pinned
+    let fr = fpane.float_rect
+    assert fr.width == 40u64 && fr.height == 7u64
+}
+
+test "shell overrides flow into panes and layout specs" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session_shell(mut s, "dev", "/tmp", "/bin/fish")?
+    let pi = s.windows[0].pane_index(created.pane) ?? 99
+    assert s.windows[0].panes[pi].shell == "/bin/fish"
+    let split = lugtty.server.split_pane_shell(mut s, .None, .Rows, 5000, "", "/bin/zsh")?
+    let si = s.windows[0].pane_index(split) ?? 99
+    assert s.windows[0].panes[si].shell == "/bin/zsh"
+    let tab = lugtty.server.create_window_shell(mut s, .Some(created.session), "bash", "", "", "/bin/bash")?
+    let wi = lugtty.server.window_index(s, tab.window) ?? 99
+    let ti = s.windows[wi].pane_index(tab.pane) ?? 99
+    assert s.windows[wi].panes[ti].shell == "/bin/bash"
+    let spec = lugtty.layout.parse("""
+layout "t" {
+    window "main" {
+        pane title="override" shell="/bin/sh"
+    }
+}
+""")?
+    let ws = spec.windows[0].clone()
+    let applied = lugtty.server.apply_layout_window(mut s, created.session, ws)?
+    let ai = s.windows[0].pane_index(applied.panes[0]) ?? s.windows[0].pane_count()
+    let awi = lugtty.server.window_index(s, applied.window) ?? 99
+    let ap = s.windows[awi].pane_index(applied.panes[0]) ?? 99
+    assert s.windows[awi].panes[ap].shell == "/bin/sh"
+    assert ai >= 0
+}
+
+test "closing the last pane in one of several tabs only closes that tab" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let tab2 = lugtty.server.create_window(mut s, .Some(created.session), "logs", "", "")?
+    let closed = lugtty.server.close_pane(mut s, .Some(tab2.pane))?
+    assert closed.window_closed
+    assert !closed.session_closed
+    assert s.windows.len() == 1
+    assert s.sessions.len() == 1
+    let closed2 = lugtty.server.close_pane(mut s, .Some(created.pane))?
+    assert closed2.window_closed
+    assert closed2.session_closed
+    assert s.sessions.len() == 0
+}
+
+
+test "float and tile automation are idempotent and preserve pane ids" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let split = lugtty.server.split_pane(mut s, .None, .Columns, 5000, "")?
+    assert s.windows[0].pane_count() == 2
+    // Floating converts the active tiled pane in place (no duplicate pane).
+    let floated = lugtty.server.float_pane(mut s, .None)?
+    assert floated == split
+    assert s.windows[0].floating_count() == 1
+    assert s.windows[0].pane_count() == 2
+    // Repeated float is idempotent and never creates another pane.
+    let again = lugtty.server.float_pane(mut s, .None)?
+    assert again == split
+    assert s.windows[0].pane_count() == 2
+    assert s.windows[0].floating_count() == 1
+    // Tiling returns the same pane to the tiled layout, idempotently.
+    let tiled = lugtty.server.tile_pane(mut s, .None)?
+    assert tiled == split
+    assert s.windows[0].floating_count() == 0
+    assert s.windows[0].pane_count() == 2
+    assert lugtty.server.tile_pane(mut s, .Some(split))? == split
+    // Explicit toggle converts tile <-> float on the same pane id.
+    assert lugtty.server.toggle_float(mut s, .Some(split))? == split
+    assert s.windows[0].floating_count() == 1
+    assert lugtty.server.toggle_float(mut s, .Some(split))? == split
+    assert s.windows[0].floating_count() == 0
+    let _ = created.session
+}
+
+test "session name validation and attach-or-create are atomic and preserve state" {
+    let s = lugtty.model.Server.new()
+    // Empty, whitespace and path-like names are rejected before allocation.
+    let invalid = try {
+        let _ = lugtty.server.create_session(mut s, "   ", "/tmp")?
+        false
+    } catch {
+        lugtty.server.Error.InvalidName => true,
+        err => fail err,
+    }
+    assert invalid
+    let invalid2 = try {
+        let _ = lugtty.server.create_session(mut s, "bad name", "/tmp")?
+        false
+    } catch {
+        lugtty.server.Error.InvalidName => true,
+        err => fail err,
+    }
+    assert invalid2
+    let invalid3 = try {
+        let _ = lugtty.server.create_session(mut s, "bad/name", "/tmp")?
+        false
+    } catch {
+        lugtty.server.Error.InvalidName => true,
+        err => fail err,
+    }
+    assert invalid3
+    assert s.sessions.len() == 0u64
+    assert s.windows.len() == 0u64
+    // Empty attach-or-create creates main once; the second call reuses it.
+    let first = lugtty.server.resolve_attach_target(mut s, "", true, "")?
+    assert first.created
+    assert s.sessions.len() == 1u64
+    assert s.sessions[0].name == "main"
+    let second = lugtty.server.resolve_attach_target(mut s, "", true, "")?
+    assert !second.created
+    assert second.session == first.session
+    assert s.sessions.len() == 1u64
+    // Named attach-or-create creates once and reuses by name/id.
+    let third = lugtty.server.resolve_attach_target(mut s, "work", true, "")?
+    assert third.created
+    assert s.sessions.len() == 2u64
+    let fourth = lugtty.server.resolve_attach_target(mut s, "work", true, "")?
+    assert !fourth.created
+    assert fourth.session == third.session
+    assert s.sessions.len() == 2u64
+    let fifth = lugtty.server.resolve_attach_target(mut s, "${third.session}", false, "")?
+    assert !fifth.created
+    assert fifth.session == third.session
+    // Explicit attach without create fails without changing state.
+    let missing = try {
+        let _ = lugtty.server.resolve_attach_target(mut s, "nope", false, "")?
+        false
+    } catch {
+        lugtty.server.Error.NoSession => true,
+        err => fail err,
+    }
+    assert missing
+    assert s.sessions.len() == 2u64
+    // Duplicate check cannot mutate existing panes/tabs.
+    let _ = lugtty.server.split_pane(mut s, .None, .Columns, 5000, "")?
+    let before_windows = s.windows.len()
+    let before_panes = s.windows[0].pane_count()
+    let dup = try {
+        let _ = lugtty.server.create_session(mut s, "work", "/tmp")?
+        false
+    } catch {
+        lugtty.server.Error.DuplicateSession(name) => {
+            assert name == "work"
+            true
+        },
+        err => fail err,
+    }
+    assert dup
+    assert s.sessions.len() == 2u64
+    assert s.windows.len() == before_windows
+    assert s.windows[0].pane_count() == before_panes
+}
+
+test "duplicate session names are rejected without changing state" {
+    let s = lugtty.model.Server.new()
+    let created = lugtty.server.create_session(mut s, "dev", "/tmp")?
+    let dup = try {
+        let again = lugtty.server.create_session(mut s, "dev", "/tmp")?
+        again.session
+    } catch {
+        lugtty.server.Error.DuplicateSession(name) => {
+            assert name == "dev"
+            0u64
+        },
+        err => {
+            let _ = err.message()
+            2u64
+        },
+    }
+    assert dup == 0u64
+    assert s.sessions.len() == 1u64
+    assert s.windows.len() == 1u64
+    assert created.session == s.sessions[0].id
+    // Protocol reports a stable duplicate kind and leaves the session intact.
+    let line = lugtty.protocol.encode_request(9, .SessionCreate { name: "dev", cwd: "/tmp", shell: "" })
+    let resp = lugtty.server.handle_line(mut s, line)
+    assert resp.contains("\"kind\":\"duplicate_session\"")
+    assert resp.contains("already exists")
+    assert s.sessions.len() == 1u64
+}

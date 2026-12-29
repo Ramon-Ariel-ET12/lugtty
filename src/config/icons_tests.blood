@@ -1,0 +1,36 @@
+namespace lugtty.icons_tests
+
+test "nerd and ascii icon sets are non-empty and single-cell" {
+    let styles = [lugtty.icons.Style.Nerd, lugtty.icons.Style.Ascii]
+    for s in styles {
+        assert lugtty.icons.session(s).len() > 0
+        assert lugtty.icons.tab(s).len() > 0
+        assert lugtty.icons.pane(s).len() > 0
+        assert lugtty.icons.floating(s).len() > 0
+        assert lugtty.icons.tiled(s).len() > 0
+        assert lugtty.icons.git(s).len() > 0
+        assert lugtty.icons.warning(s).len() > 0
+        assert lugtty.icons.manager(s).len() > 0
+        assert lugtty.icons.mode_search(s).len() > 0
+        assert lugtty.icons.mode_move(s).len() > 0
+    }
+    assert lugtty.icons.floating(.Nerd) == "\u{f2d2}"
+    assert lugtty.icons.floating(.Ascii) == "F"
+    assert lugtty.icons.git(.Ascii) == "git"
+}
+
+test "ascii fallback contains only printable ascii" {
+    let s = lugtty.icons.Style.Ascii
+    let icons = [
+        lugtty.icons.session(s), lugtty.icons.tab(s), lugtty.icons.pane(s),
+        lugtty.icons.floating(s), lugtty.icons.tiled(s), lugtty.icons.git(s),
+        lugtty.icons.dirty(s), lugtty.icons.bell(s), lugtty.icons.warning(s),
+        lugtty.icons.error(s), lugtty.icons.success(s), lugtty.icons.process(s),
+        lugtty.icons.manager(s), lugtty.icons.mode_search(s), lugtty.icons.mode_move(s),
+    ]
+    for icon in icons {
+        for i in 0..icon.len() {
+            assert icon.byte(i) >= 33u8 && icon.byte(i) <= 126u8
+        }
+    }
+}

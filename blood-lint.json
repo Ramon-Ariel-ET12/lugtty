@@ -1,0 +1,10 @@
+{
+  "allow": [
+    "empty_catch_swallow",
+    "large_copy_struct",
+    "swappable_str_params",
+    "unused_needs",
+    "unwired_export",
+    "while_push_grow"
+  ]
+}

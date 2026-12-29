@@ -1,0 +1,332 @@
+namespace lugtty.model_tests
+
+fn window_with_one(area: lugtty.model.Rect) -> lugtty.model.Window {
+    let pane = lugtty.model.Pane.new(1, "one", "sh")
+    lugtty.model.Window.create(10, "main", move pane, area)
+}
+
+test "rect split preserves cells and inserts a divider" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let (left, right) = lugtty.model.split_rect(area, .Columns, 6000)
+    assert left.width == 59
+    assert right.x == 60
+    assert right.width == 40
+    assert left.width + 1 + right.width == area.width
+    let (top, bottom) = lugtty.model.split_rect(area, .Rows, 5000)
+    assert top.height == 14
+    assert bottom.y == 15
+    assert bottom.height == 15
+    assert top.height + 1 + bottom.height == area.height
+}
+
+test "split pane relayouts and focuses new pane" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "two", "sh")
+    let new_id = w.split_pane(1, move p2, .Columns, 6000)?
+    assert new_id == 2
+    assert w.active_pane == 2
+    assert w.pane_count() == 2
+    assert w.tiled_count() == 2
+    let r1 = w.pane_rect(1)?
+    let r2 = w.pane_rect(2)?
+    assert r1.x == 0 && r1.width == 59
+    assert r2.x == 60 && r2.width == 40
+    let p3 = lugtty.model.Pane.new(3, "three", "sh")
+    let _ = w.split_pane(2, move p3, .Rows, 5000)?
+    let r2b = w.pane_rect(2)?
+    let r3 = w.pane_rect(3)?
+    assert r2b.y == 0 && r2b.height == 14
+    assert r3.y == 15 && r3.height == 15
+}
+
+test "directional focus follows geometry" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "two", "sh")
+    let _ = w.split_pane(1, move p2, .Columns, 6000)?
+    let p3 = lugtty.model.Pane.new(3, "three", "sh")
+    let _ = w.split_pane(2, move p3, .Rows, 5000)?
+    assert w.active_pane == 3
+    assert w.focus_direction(.Up) == 2
+    assert w.focus_direction(.Left) == 1
+    assert w.focus_direction(.Right) == 3
+    assert w.focus_direction(.Up) == 2
+    assert w.focus_direction(.Down) == 3
+    assert w.focus_direction(.Right) == 3
+}
+
+test "removing a tiled pane collapses the split" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "two", "sh")
+    let _ = w.split_pane(1, move p2, .Columns, 6000)?
+    let p3 = lugtty.model.Pane.new(3, "three", "sh")
+    let _ = w.split_pane(2, move p3, .Rows, 5000)?
+    let next = w.remove_pane(3)?
+    assert next == 2
+    assert w.pane_count() == 2
+    assert w.pane_index(3) == .None
+    let r2 = w.pane_rect(2)?
+    assert r2.y == 0 && r2.height == 30
+    // Re-splitting the promoted pane must not find a stale leaf cell.
+    let p4 = lugtty.model.Pane.new(4, "four", "sh")
+    let _ = w.split_pane(2, move p4, .Rows, 5000)?
+    let r4 = w.pane_rect(4)?
+    assert r4.height == 15
+}
+
+test "floating panes handle z-order, pin, modal and hide" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "float", "htop")
+    let rect = lugtty.model.Rect { x: 10, y: 5, width: 40, height: 12 }
+    let fid = w.create_floating(move p2, rect, lugtty.model.FloatOptions.new())?
+    assert fid == 2
+    assert w.floating_count() == 1
+    assert w.active_pane == 2
+    assert w.toggle_modal(2)?
+    assert w.modal_pane == 2
+    let p3 = lugtty.model.Pane.new(3, "modal", "less")
+    let _ = w.create_floating(move p3, rect, lugtty.model.FloatOptions { modal: true, pinned: false }) ?? 0
+    assert w.floating_count() == 1
+    assert w.toggle_modal(2)? == false
+    assert w.modal_pane == 0
+    assert w.toggle_pin(2)?
+    let z1 = w.raise_float(2)?
+    assert z1 >= 1
+    assert w.toggle_hidden(2)?
+    assert w.active_pane != 2
+    assert w.toggle_hidden(2)? == false
+    assert w.active_pane == 2
+}
+
+test "converting between tiled and floating keeps the pane" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let _ = w.toggle_float(1)?
+    assert w.tiled_count() == 0
+    assert w.floating_count() == 1
+    let fr = w.pane_rect(1)?
+    assert fr.width == 70 && fr.height == 18
+    let _ = w.toggle_float(1)?
+    assert w.tiled_count() == 1
+    assert w.floating_count() == 0
+    assert w.root != 0
+    let r = w.pane_rect(1)?
+    assert r.width == 100 && r.height == 30
+}
+
+test "rejects bad ratios and last pane removal" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "two", "sh")
+    let bad = try {
+        let _ = w.split_pane(1, move p2, .Columns, 10000)?
+        false
+    } catch {
+        lugtty.model.Error.RatioOutOfRange => true,
+        err => fail err,
+    }
+    assert bad
+    let last = try {
+        let _ = w.remove_pane(1)?
+        false
+    } catch {
+        lugtty.model.Error.LastPane => true,
+        err => fail err,
+    }
+    assert last
+}
+
+test "zoom only affects the active tiled pane" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "two", "sh")
+    let _ = w.split_pane(1, move p2, .Columns, 6000)?
+    assert w.active_pane == 2
+    assert w.zoom_toggle()?
+    let r = w.pane_rect(2)?
+    assert r.width == 100 && r.height == 30
+    assert w.focus_direction(.Left) == 2
+    assert w.zoom_toggle()? == false
+}
+
+test "resize_active adjusts split ratios and float dimensions" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "right", "sh")
+    let _ = w.split_pane(1, move p2, .Columns, 5000)?
+    assert w.resize_active(.Right, 10u64)
+    let lw = w.pane_rect(1)?
+    assert lw.width == 59u64
+    assert w.resize_active(.Left, 20u64)
+    let lw2 = w.pane_rect(1)?
+    assert lw2.width == 39u64
+    // Floating pane resize changes cell dimensions while staying clamped.
+    let floater = lugtty.model.Pane.new(3, "float", "sh")
+    let _ = w.create_floating(move floater, lugtty.model.Rect { x: 10, y: 4, width: 40, height: 10 }, lugtty.model.FloatOptions.new())?
+    assert w.resize_active(.Right, 5u64)
+    let fr = w.pane_rect(3)?
+    assert fr.width == 50u64
+}
+
+test "swap_active exchanges two tiled panes and keeps focus in place" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "right", "sh")
+    let _ = w.split_pane(1, move p2, .Columns, 5000)?
+    assert w.active_pane == 2
+    let swapped = w.swap_active(.Left)
+    assert swapped == 2
+    assert w.active_pane == 2
+    assert w.pane_rect(1)?.x == 50u64
+    assert w.pane_rect(2)?.x == 0u64
+}
+
+test "gap hit testing and ratio dragging resize splits" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "right", "sh")
+    let _ = w.split_pane(1, move p2, .Columns, 5000)?
+    let split = w.gap_split_at(49u64, 5u64) ?? 0u64
+    assert split != 0u64
+    assert w.gap_split_at(10u64, 5u64) is .None
+    assert w.resize_split_to(split, 29u64, 5u64)
+    assert w.pane_rect(1)?.width == 28u64
+    assert w.pane_rect(2)?.x == 29u64
+    // Row splits expose a horizontal divider.
+    let p3 = lugtty.model.Pane.new(3, "bottom", "sh")
+    let _ = w.split_pane(2, move p3, .Rows, 5000)?
+    let rsplit = w.gap_split_at(70u64, 14u64) ?? 0u64
+    assert rsplit != 0u64
+    assert w.resize_split_to(rsplit, 70u64, 9u64)
+    assert w.pane_rect(2)?.height == 8u64
+}
+
+test "floating panes can be moved and resized with clamping" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "float", "sh")
+    let _ = w.create_floating(move p2, lugtty.model.Rect { x: 20, y: 5, width: 30, height: 10 }, lugtty.model.FloatOptions.new())?
+    assert w.move_float_to(2, 10u64, 4u64)
+    let r = w.pane_rect(2)?
+    assert r.x == 10u64 && r.y == 4u64 && r.width == 30u64 && r.height == 10u64
+    // Clamps to the window bounds instead of escaping.
+    assert w.move_float_to(2, 500u64, 500u64)
+    let r2 = w.pane_rect(2)?
+    assert r2.x + r2.width == 100u64
+    assert r2.y + r2.height == 30u64
+    assert w.move_float_to(2, 10u64, 4u64)
+    assert w.resize_float_to(2, 45u64, 12u64)
+    let r3 = w.pane_rect(2)?
+    assert r3.width == 45u64 && r3.height == 12u64
+    // Pinned floats stay put.
+    let _ = w.toggle_pin(2)?
+    assert !w.move_float_to(2, 0u64, 0u64)
+    assert !w.resize_float_to(2, 20u64, 8u64)
+}
+
+
+test "floating resize edges, keyboard move and modal focus rules" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "float", "sh")
+    let _ = w.create_floating(move p2, lugtty.model.Rect { x: 20, y: 5, width: 30, height: 10 }, lugtty.model.FloatOptions.new())?
+    // Drag left edge outward and bottom edge downward.
+    assert w.resize_float_edge(2, 1u8, 14u64, 5u64)
+    let r1 = w.pane_rect(2)?
+    assert r1.x == 14u64 && r1.width == 36u64 && r1.y == 5u64
+    assert w.resize_float_edge(2, 8u8, 20u64, 20u64)
+    let r2 = w.pane_rect(2)?
+    assert r2.height == 16u64 && r2.y == 5u64
+    // Corner drag clamps to minimum size and window bounds.
+    assert w.resize_float_edge(2, 2u8, 0u64, 5u64)
+    let r3 = w.pane_rect(2)?
+    assert r3.width >= 4u64
+    // Keyboard move shifts the float and respects bounds.
+    assert w.move_active_float(.Right, 3u64)
+    let r4 = w.pane_rect(2)?
+    assert r4.x == r3.x + 3u64
+    assert w.move_active_float(.Left, 1000u64)
+    assert w.pane_rect(2)?.x == 0u64
+    // Pinned floats do not move or edge-resize.
+    assert w.toggle_pin(2)?
+    assert !w.move_active_float(.Right, 1u64)
+    assert !w.resize_float_edge(2, 2u8, 50u64, 10u64)
+    assert !w.resize_active(.Right, 5u64)
+    // Modal float keeps focus and cannot be bypassed.
+    assert w.toggle_modal(2)?
+    assert w.modal_pane == 2
+    assert w.active_pane == 2
+    assert w.focus_direction(.Left) == 2
+    assert w.focus_next() == 2
+    let blocked = try {
+        let _ = w.focus_pane(1)?
+        false
+    } catch {
+        lugtty.model.Error.ModalExists => true,
+        err => fail err,
+    }
+    assert blocked
+    let extra = lugtty.model.Pane.new(3, "extra", "sh")
+    let denied = try {
+        let _ = w.create_floating(move extra, lugtty.model.Rect { x: 0, y: 0, width: 20, height: 6 }, lugtty.model.FloatOptions.new())?
+        false
+    } catch {
+        lugtty.model.Error.ModalExists => true,
+        err => fail err,
+    }
+    assert denied
+    // Hiding a modal float clears modal capture and focus returns to tiled pane.
+    assert w.toggle_hidden(2)?
+    assert w.modal_pane == 0
+    assert w.active_pane == 1
+}
+
+test "default float placement cascades and conversion preserves pane identity" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "float", "sh")
+    let _ = w.create_floating(move p2, lugtty.model.Rect { x: 0, y: 0, width: 20, height: 5 }, lugtty.model.FloatOptions.new())?
+    let next = w.default_float_rect()
+    assert next.x > 15u64
+    assert next.width == 70u64 && next.height == 18u64
+    let count_before = w.pane_count()
+    let _ = w.toggle_float(2)?
+    assert w.pane_count() == count_before
+    assert w.floating_count() == 0
+    let _ = w.toggle_float(2)?
+    assert w.floating_count() == 1
+    assert w.pane_index(2) is .Some(_)
+}
+
+test "floats stay inside the terminal across resizes and tiny areas" {
+    let area = lugtty.model.Rect { x: 0, y: 0, width: 100, height: 30 }
+    let w = window_with_one(area)
+    let p2 = lugtty.model.Pane.new(2, "float", "sh")
+    let _ = w.create_floating(move p2, lugtty.model.Rect { x: 60, y: 20, width: 30, height: 10 }, lugtty.model.FloatOptions.new())?
+    // Shrinking the terminal clamps the card fully inside and keeps the title reachable.
+    w.relayout(lugtty.model.Rect { x: 0, y: 0, width: 40, height: 12 })
+    let r = w.pane_rect(2)?
+    assert r.x >= 0u64 && r.y >= 0u64
+    assert r.x + r.width <= 40u64
+    assert r.y + r.height <= 12u64
+    assert r.width >= lugtty.model.float_min_size(w.area).0
+    assert r.height >= lugtty.model.float_min_size(w.area).1
+    // Aggressive edge resizing never drops below the central minimum.
+    assert w.resize_float_edge(2, 2u8, 0u64, 0u64)
+    let rmin = w.pane_rect(2)?
+    assert rmin.width == lugtty.model.float_min_size(w.area).0
+    assert rmin.height >= lugtty.model.float_min_size(w.area).1
+    // Tiny terminal: the float occupies the available area instead of disappearing.
+    w.relayout(lugtty.model.Rect { x: 0, y: 0, width: 4, height: 3 })
+    let tiny = w.pane_rect(2)?
+    assert tiny.x == 0u64 && tiny.y == 0u64
+    assert tiny.width == 4u64 && tiny.height == 3u64
+    assert w.default_float_rect().width == 4u64
+    // Zero-area layouts are degenerate but must not underflow or panic.
+    w.relayout(lugtty.model.Rect { x: 0, y: 0, width: 0, height: 0 })
+    let zero = w.pane_rect(2)?
+    assert zero.width == 0u64 && zero.height == 0u64
+}

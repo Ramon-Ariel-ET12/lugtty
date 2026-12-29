@@ -1,0 +1,92 @@
+namespace lugtty.colors
+
+// Color parsing shared by configuration validation and theme construction.
+// Supports #rgb, #rrggbb, the 16 ANSI names and the explicit `default`
+// keyword. Empty strings mean "inherit" to callers.
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8))
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8))
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8))
+    } else {
+        .None
+    }
+}
+
+priv fn named(name: str) -> Option<vt.PackedColor> {
+    if name == "default" || name == "none" || name == "transparent" {
+        return .Some(vt.PackedColor.default())
+    }
+    match name {
+        "black" => .Some(vt.PackedColor.indexed(0u8)),
+        "red" => .Some(vt.PackedColor.indexed(1u8)),
+        "green" => .Some(vt.PackedColor.indexed(2u8)),
+        "yellow" => .Some(vt.PackedColor.indexed(3u8)),
+        "blue" => .Some(vt.PackedColor.indexed(4u8)),
+        "magenta" => .Some(vt.PackedColor.indexed(5u8)),
+        "cyan" => .Some(vt.PackedColor.indexed(6u8)),
+        "white" => .Some(vt.PackedColor.indexed(7u8)),
+        "bright-black" | "gray" | "grey" => .Some(vt.PackedColor.indexed(8u8)),
+        "bright-red" => .Some(vt.PackedColor.indexed(9u8)),
+        "bright-green" => .Some(vt.PackedColor.indexed(10u8)),
+        "bright-yellow" => .Some(vt.PackedColor.indexed(11u8)),
+        "bright-blue" => .Some(vt.PackedColor.indexed(12u8)),
+        "bright-magenta" => .Some(vt.PackedColor.indexed(13u8)),
+        "bright-cyan" => .Some(vt.PackedColor.indexed(14u8)),
+        "bright-white" => .Some(vt.PackedColor.indexed(15u8)),
+        _ => .None,
+    }
+}
+
+pub fn parse(text: str) -> Option<vt.PackedColor> {
+    let s = text.trim()
+    if s.len() == 0 {
+        return .None
+    }
+    if !s.starts_with("#") {
+        if s.starts_with("ansi:") {
+            let raw = s["ansi:".len()..]
+            let idx = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            if idx > 255u64 {
+                return .None
+            }
+            return .Some(vt.PackedColor.indexed(idx.to_u8()))
+        }
+        return named(s)
+    }
+    let body = s["#".len()..]
+    if body.len() == 3 {
+        let r = hex_digit(body.byte(0)) ?? 255u8
+        let g = hex_digit(body.byte(1)) ?? 255u8
+        let b = hex_digit(body.byte(2)) ?? 255u8
+        if r > 15u8 || g > 15u8 || b > 15u8 {
+            return .None
+        }
+        return .Some(vt.PackedColor.rgb(r * 17u8, g * 17u8, b * 17u8))
+    }
+    if body.len() == 6 {
+        let r0 = hex_digit(body.byte(0)) ?? 255u8
+        let r1 = hex_digit(body.byte(1)) ?? 255u8
+        let g0 = hex_digit(body.byte(2)) ?? 255u8
+        let g1 = hex_digit(body.byte(3)) ?? 255u8
+        let b0 = hex_digit(body.byte(4)) ?? 255u8
+        let b1 = hex_digit(body.byte(5)) ?? 255u8
+        if r0 > 15u8 || r1 > 15u8 || g0 > 15u8 || g1 > 15u8 || b0 > 15u8 || b1 > 15u8 {
+            return .None
+        }
+        return .Some(vt.PackedColor.rgb(r0 * 16u8 + r1, g0 * 16u8 + g1, b0 * 16u8 + b1))
+    }
+    .None
+}
+
+pub fn valid(text: str) -> bool {
+    parse(text).is_some()
+}

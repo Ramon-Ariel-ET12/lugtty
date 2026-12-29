@@ -1,0 +1,111 @@
+namespace lugtty.keys_tests
+
+test "leader defaults to Alt+Space and spec encoding covers modifiers" {
+    let alt_space = lugtty.keys.spec_bytes("Alt+Space") ?? ""
+    assert alt_space == "\u{1b} "
+    let ctrl_space = lugtty.keys.spec_bytes("C-Space") ?? ""
+    assert ctrl_space.len() == 1
+    assert ctrl_space.byte(0) == 0u8
+    let left = lugtty.keys.spec_bytes("Alt+Left") ?? ""
+    assert left == "\u{1b}[1;3D"
+    let ctrl_a = lugtty.keys.spec_bytes("C-a") ?? ""
+    assert ctrl_a.len() == 1 && ctrl_a.byte(0) == 1u8
+    let f5 = lugtty.keys.spec_bytes("F5") ?? ""
+    assert f5 == "\u{1b}[15~"
+}
+
+test "raw key decoder handles arrows, alt arrows, tabs and control keys" {
+    let up = lugtty.keys.parse_key([27u8, 91u8, 65u8]) ?? lugtty.keys.ParsedKey { key: .Unknown, used: 0 }
+    assert up.key == .Up
+    assert up.used == 3
+    let alt_left = lugtty.keys.parse_key([27u8, 91u8, 49u8, 59u8, 51u8, 68u8]) ?? lugtty.keys.ParsedKey { key: .Unknown, used: 0 }
+    assert alt_left.key == .AltLeft
+    assert alt_left.used == 6
+    let backtab = lugtty.keys.parse_key([27u8, 91u8, 90u8]) ?? lugtty.keys.ParsedKey { key: .Unknown, used: 0 }
+    assert backtab.key == .BackTab
+    assert backtab.used == 3
+    let ctrl = lugtty.keys.parse_key([1u8]) ?? lugtty.keys.ParsedKey { key: .Unknown, used: 0 }
+    assert ctrl.key == .Ctrl(97u8)
+    assert ctrl.used == 1
+    let text = lugtty.keys.parse_key([124u8]) ?? lugtty.keys.ParsedKey { key: .Unknown, used: 0 }
+    assert text.key == .Text(124u8)
+    // Incomplete escape prefixes ask for more bytes.
+    assert lugtty.keys.parse_key([27u8]) is .None
+    assert lugtty.keys.parse_key([27u8, 91u8]) is .None
+}
+
+test "keymap matches leader, prefix and configured bindings" {
+    let cfg = lugtty.config.parse("""
+leader "Alt+Space"
+tmux-prefix "C-b"
+bind mode="normal" key="Alt+h" action="pane.focus-left"
+bind mode="resize" key="H" action="pane.resize-left-5"
+""")?
+    let km = lugtty.keys.KeyMap.new(cfg)
+    assert km.leader == "Alt+Space"
+    assert km.match_leader([27u8, 32u8]) == .Some(2u64)
+    assert km.match_leader([2u8]) == .Some(1u64)
+    let m = km.match_binding("normal", [27u8, 104u8])
+    assert m.action == .PaneFocusLeft
+    assert m.consumed == 2u64
+    assert !m.needs_more
+    let resize = km.match_binding("resize", [72u8])
+    assert resize.action == .PaneResizeLeft
+    let alt_left = km.match_binding("normal", [27u8, 91u8, 49u8, 59u8, 51u8, 68u8])
+    assert alt_left.action == .PaneFocusLeft
+    assert alt_left.consumed == 6u64
+}
+
+test "keymap reports partial prefixes for escape sequences" {
+    let cfg = lugtty.config.parse("")?
+    let km = lugtty.keys.KeyMap.new(cfg)
+    let m = km.match_binding("normal", [27u8, 91u8, 49u8])
+    assert m.action == .None
+    assert m.needs_more
+    assert km.needs_more_normal([27u8])
+    assert !km.needs_more_normal([27u8, 104u8])
+}
+
+test "mouse SGR reports decode buttons, wheel, motion and modifiers" {
+    let bytes: [u8] = "\u{1b}[<0;12;5M"
+    assert lugtty.keys.looks_like_mouse(bytes)
+    let press = lugtty.keys.parse_mouse(bytes) ?? lugtty.keys.ParsedMouse {
+        input: lugtty.keys.MouseInput { button: .None, action: .Press, x: 0, y: 0, shift: false, alt: false, ctrl: false },
+        used: 0,
+    }
+    assert press.input.button == .Left
+    assert press.input.action == .Press
+    assert press.input.x == 11u64
+    assert press.input.y == 4u64
+    assert press.used == 10u64
+
+    let wheel_bytes: [u8] = "\u{1b}[<64;3;2M"
+    let wheel = lugtty.keys.parse_mouse(wheel_bytes) ?? press
+    assert wheel.input.button == .WheelUp
+    assert wheel.input.action == .Press
+
+    let motion_bytes: [u8] = "\u{1b}[<32;9;7M"
+    let motion = lugtty.keys.parse_mouse(motion_bytes) ?? press
+    assert motion.input.action == .Move
+    assert motion.input.x == 8u64
+    assert motion.input.y == 6u64
+
+    let release_bytes: [u8] = "\u{1b}[<2;4;4m"
+    let release = lugtty.keys.parse_mouse(release_bytes) ?? press
+    assert release.input.button == .Right
+    assert release.input.action == .Release
+
+    let ctrl_bytes: [u8] = "\u{1b}[<16;1;1M"
+    let ctrl = lugtty.keys.parse_mouse(ctrl_bytes) ?? press
+    assert ctrl.input.ctrl
+    assert lugtty.keys.parse_mouse([27u8, 91u8, 60u8, 48u8]) is .None
+}
+
+test "action names cover scroll, search and the unified session manager" {
+    assert lugtty.keys.Action.from_name("mode.scroll") == .Some(.ModeScroll)
+    assert lugtty.keys.Action.from_name("mode.search") == .Some(.ModeSearch)
+    assert lugtty.keys.Action.from_name("session.manager") == .Some(.SessionManager)
+    assert lugtty.keys.Action.from_name("session.menu") == .Some(.SessionManager)
+    assert lugtty.keys.Action.from_name("layout.menu") == .Some(.SessionManager)
+    assert lugtty.keys.Action.SessionManager.name() == "session.manager"
+}
