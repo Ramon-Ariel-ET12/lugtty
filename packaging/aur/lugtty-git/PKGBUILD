@@ -16,10 +16,10 @@
 
 _gh="Ramon-Ariel-ET12"
 _repo="${LUGTTY_REPO:-https://github.com/${_gh}/lugtty.git}"
-_bloodver="0.0.20"
+_bloodver="0.0.28"
 _bloodarchive="blood-${_bloodver}-linux-x86_64.tar.gz"
 _bloodurl="https://github.com/anomalyco/blood/releases/download/v${_bloodver}/${_bloodarchive}"
-_bloodsha="84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7"
+_bloodsha="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
 
 pkgname=lugtty-git
 pkgver="${LUGTTY_PKGVER:-0.1.0.r7.gc1b6c46}"
@@ -71,6 +71,7 @@ check() {
   cd "$srcdir/lugtty"
   export PATH="$srcdir/blood-toolchain:$PATH"
   blood check
+  blood lint
   BLOOD_NO_VERDICT_CACHE=1 blood test
 }
 

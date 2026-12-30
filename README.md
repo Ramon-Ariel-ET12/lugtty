@@ -67,7 +67,7 @@ lugtty is a from-scratch terminal multiplexer. A small background server owns yo
 
 ## Quickstart
 
-Requirements for building: Blood 0.0.20 (`~/.blood/bin/blood`) and Clang 16+ (plus `lld` or `binutils`).
+Requirements for building: Blood 0.0.28 (`~/.blood/bin/blood`) and Clang 16+ (plus `lld` or `binutils`).
 
 ```sh
 blood check
@@ -118,7 +118,7 @@ CLI output is human-readable by default. Errors are written to stderr with non-z
 
 A `lugtty-git` package is provided under `packaging/aur/lugtty-git/`:
 
-- `PKGBUILD` builds the current `main` branch with the pinned Blood 0.0.20 toolchain, installs `/usr/bin/lugtty` and the annotated system example `/etc/lugtty/lugtty.kdl` (tracked as a pacman `backup` file).
+- `PKGBUILD` builds the current `main` branch with the pinned Blood 0.0.28 toolchain, installs `/usr/bin/lugtty` and the annotated system example `/etc/lugtty/lugtty.kdl` (tracked as a pacman `backup` file).
 - `lugtty.install` prints first-run/upgrade guidance and never writes to user home directories.
 - `scripts/setup_lugtty_git.sh` builds a package from the current working-tree snapshot, installs it with `pacman -U`, and resets any running lugtty server so the new binary is used.
 
@@ -335,7 +335,7 @@ Not yet implemented:
 
 ## Performance
 
-Measured with [`scripts/bench.py`](scripts/bench.py) on the same machine under isolated runtime/config dirs: 12-core AMD Ryzen 5 5600G, Linux 7.4.0-6-cachyos, 160×48 benchmark clients, `/bin/sh`, 10,000 scrollback/history lines for all three, 5-run medians for startup and 3-run medians for attach, single-run scenario memory with 0.8 s settle. Blood 0.0.20 (`#46d1449e`), tmux 3.8a, zellij 0.46.2, Kitty 0.51.1, `/bin/sh` panes. This is a reproducible sanity benchmark, not a controlled publication-grade benchmark; Zellij is driven through a headless background session plus one pump-controlled PTY client for action-heavy tests.
+Measured with [`scripts/bench.py`](scripts/bench.py) on the same machine under isolated runtime/config dirs: 12-core AMD Ryzen 5 5600G, Linux 7.4.0-6-cachyos, 160×48 benchmark clients, `/bin/sh`, 10,000 scrollback/history lines for all three, 5-run medians for startup and 3-run medians for attach, single-run scenario memory with 0.8 s settle. Blood 0.0.20 (`#46d1449e`; benchmark snapshot before the 0.0.28 toolchain update), tmux 3.8a, zellij 0.46.2, Kitty 0.51.1, `/bin/sh` panes. This is a reproducible sanity benchmark, not a controlled publication-grade benchmark; Zellij is driven through a headless background session plus one pump-controlled PTY client for action-heavy tests.
 
 | Workload / metric | lugtty | tmux 3.8a | zellij 0.46.2 | Winner |
 |---|---:|---:|---:|---|

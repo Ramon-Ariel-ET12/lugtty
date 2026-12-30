@@ -731,7 +731,7 @@ priv fn spawn_live_pane(mut rt: Runtime, pane_id: u64) -> bool needs { pty.PtySy
             env_pairs.push(("LUGTTY_SESSION", "${sid}"))
         }
     }
-    opts.env = pty.EnvPolicy.Overlay(move env_pairs)
+    opts.env = pty.EnvPolicy.Overlay { set: move env_pairs }
     let p = try {
         pty.Pty.spawn(program, args.view_of(), opts)?
     } catch {
@@ -1319,7 +1319,7 @@ priv fn tiled_pane_at(rt: Runtime, wi: u64, x: u64, y: u64) -> u64 {
     0u64
 }
 
-priv fn pane_accent_color(rt: Runtime, theme: lugtty.frame.Theme, pane_id: u64) -> vt.PackedColor {
+priv fn pane_accent_color(rt: Runtime, theme: lugtty.frame.Theme, pane_id: u64) -> ui.tokens.PackedColor {
     lugtty.colors.pane_accent(theme.accent, pane_id, rt.config.pane_colors)
 }
 
@@ -1977,7 +1977,7 @@ priv fn notify_icon(kind: u8, icons: lugtty.icons.Style) -> str {
     }
 }
 
-priv fn notify_color(kind: u8, theme: lugtty.frame.Theme) -> vt.PackedColor {
+priv fn notify_color(kind: u8, theme: lugtty.frame.Theme) -> ui.tokens.PackedColor {
     if kind == lugtty.notify.KIND_WARNING {
         theme.warning
     } else if kind == lugtty.notify.KIND_ERROR {
@@ -2013,7 +2013,7 @@ priv fn len_of_first_line(text: str) -> u64 {
     text.len()
 }
 
-priv fn draw_panel_bg(mut f: lugtty.frame.Frame, r: lugtty.model.Rect, title: str, accent: vt.PackedColor, bg: vt.PackedColor, theme: lugtty.frame.Theme) {
+priv fn draw_panel_bg(mut f: lugtty.frame.Frame, r: lugtty.model.Rect, title: str, accent: ui.tokens.PackedColor, bg: ui.tokens.PackedColor, theme: lugtty.frame.Theme) {
     if r.width < 4 || r.height < 3 {
         return
     }
@@ -2031,7 +2031,7 @@ priv fn draw_panel_bg(mut f: lugtty.frame.Frame, r: lugtty.model.Rect, title: st
     }
 }
 
-priv fn draw_panel(mut f: lugtty.frame.Frame, r: lugtty.model.Rect, title: str, accent: vt.PackedColor, theme: lugtty.frame.Theme) {
+priv fn draw_panel(mut f: lugtty.frame.Frame, r: lugtty.model.Rect, title: str, accent: ui.tokens.PackedColor, theme: lugtty.frame.Theme) {
     draw_panel_bg(mut f, r, title, accent, theme.overlay_bg, theme)
 }
 
@@ -2222,7 +2222,7 @@ priv fn draw_notifications_history(mut f: lugtty.frame.Frame, rt: Runtime, ci: u
         let age_w = lugtty.frame.text_width(age)
         let right_edge = bx + box_w - 2
         let age_x = if x2 + 1 + age_w <= right_edge { right_edge - age_w } else { right_edge }
-        let body_line = flatten_newlines(n.body.clone())
+        let body_line = flatten_newlines(n.body)
         let text = "${n.title}  ${body_line}"
         let max_text = if age_x > x2 + 1 { age_x - x2 - 1 } else { right_edge - x2 }
         let _ = f.put_text_clipped(x2, yy, max_text, text, text_style)

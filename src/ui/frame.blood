@@ -15,38 +15,38 @@ pub enum BorderStyle {
 
 @derive(Copy)
 pub struct Theme {
-    pub fg: vt.PackedColor,
-    pub secondary: vt.PackedColor,
-    pub bg: vt.PackedColor,
-    pub surface: vt.PackedColor,
-    pub muted: vt.PackedColor,
-    pub accent: vt.PackedColor,
-    pub accent_fg: vt.PackedColor,
-    pub selection_bg: vt.PackedColor,
-    pub selection_fg: vt.PackedColor,
-    pub border: vt.PackedColor,
-    pub border_active: vt.PackedColor,
-    pub success: vt.PackedColor,
-    pub warning: vt.PackedColor,
-    pub error: vt.PackedColor,
-    pub info: vt.PackedColor,
-    pub shadow: vt.PackedColor,
-    pub card_bg: vt.PackedColor,
-    pub overlay_bg: vt.PackedColor,
-    pub menu_bg: vt.PackedColor,
-    pub notification_bg: vt.PackedColor,
-    pub search_bg: vt.PackedColor,
-    pub search_fg: vt.PackedColor,
-    pub search_current_bg: vt.PackedColor,
-    pub search_current_fg: vt.PackedColor,
-    pub status_bg: vt.PackedColor,
-    pub status_fg: vt.PackedColor,
-    pub status_accent: vt.PackedColor,
+    pub fg: ui.tokens.PackedColor,
+    pub secondary: ui.tokens.PackedColor,
+    pub bg: ui.tokens.PackedColor,
+    pub surface: ui.tokens.PackedColor,
+    pub muted: ui.tokens.PackedColor,
+    pub accent: ui.tokens.PackedColor,
+    pub accent_fg: ui.tokens.PackedColor,
+    pub selection_bg: ui.tokens.PackedColor,
+    pub selection_fg: ui.tokens.PackedColor,
+    pub border: ui.tokens.PackedColor,
+    pub border_active: ui.tokens.PackedColor,
+    pub success: ui.tokens.PackedColor,
+    pub warning: ui.tokens.PackedColor,
+    pub error: ui.tokens.PackedColor,
+    pub info: ui.tokens.PackedColor,
+    pub shadow: ui.tokens.PackedColor,
+    pub card_bg: ui.tokens.PackedColor,
+    pub overlay_bg: ui.tokens.PackedColor,
+    pub menu_bg: ui.tokens.PackedColor,
+    pub notification_bg: ui.tokens.PackedColor,
+    pub search_bg: ui.tokens.PackedColor,
+    pub search_fg: ui.tokens.PackedColor,
+    pub search_current_bg: ui.tokens.PackedColor,
+    pub search_current_fg: ui.tokens.PackedColor,
+    pub status_bg: ui.tokens.PackedColor,
+    pub status_fg: ui.tokens.PackedColor,
+    pub status_accent: ui.tokens.PackedColor,
     pub border_style: BorderStyle,
 }
 
-priv fn c(r: u8, g: u8, b: u8) -> vt.PackedColor {
-    vt.PackedColor.rgb(r, g, b)
+priv fn c(r: u8, g: u8, b: u8) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.rgb(r, g, b)
 }
 
 pub fn theme_for(name: str) -> Theme {
@@ -115,7 +115,7 @@ pub fn theme_for(name: str) -> Theme {
     }
 }
 
-priv fn parse_override(text: str, fallback: vt.PackedColor) -> vt.PackedColor {
+priv fn parse_override(text: str, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
     if text.len() == 0 {
         fallback
     } else {
@@ -143,10 +143,10 @@ pub fn BorderStyle.from_name(name: str) -> BorderStyle {
 pub fn theme_for_config(cfg: lugtty.config.Config) -> Theme {
     let base = theme_for(cfg.theme)
     let s = cfg.theme_settings
-    let default_bg = if s.transparent { vt.PackedColor.default() } else { base.bg }
-    let default_surface = if s.transparent { vt.PackedColor.default() } else { base.surface }
-    let default_overlay = if s.transparent { vt.PackedColor.default() } else { base.overlay_bg }
-    let default_shadow = if s.transparent { vt.PackedColor.default() } else { base.shadow }
+    let default_bg = if s.transparent { ui.tokens.PackedColor.default() } else { base.bg }
+    let default_surface = if s.transparent { ui.tokens.PackedColor.default() } else { base.surface }
+    let default_overlay = if s.transparent { ui.tokens.PackedColor.default() } else { base.overlay_bg }
+    let default_shadow = if s.transparent { ui.tokens.PackedColor.default() } else { base.shadow }
     let t = Theme {
         fg: parse_override(s.foreground, base.fg),
         secondary: parse_override(s.secondary, base.secondary),
@@ -172,7 +172,7 @@ pub fn theme_for_config(cfg: lugtty.config.Config) -> Theme {
         search_fg: base.search_fg,
         search_current_bg: parse_override(s.search_current, base.search_current_bg),
         search_current_fg: base.search_current_fg,
-        status_bg: vt.PackedColor.default(),
+        status_bg: ui.tokens.PackedColor.default(),
         status_fg: parse_override(s.status_foreground, base.fg),
         status_accent: parse_override(s.status_accent, base.accent),
         border_style: BorderStyle.from_name(s.border_style),
@@ -189,17 +189,17 @@ pub fn theme_for_config(cfg: lugtty.config.Config) -> Theme {
     } else if s.status_background {
         if !surface.is_default() { surface } else if !bg.is_default() { bg } else { base.surface }
     } else {
-        vt.PackedColor.default()
+        ui.tokens.PackedColor.default()
     }
     Theme { bg, surface, shadow, card_bg: card, overlay_bg: overlay, menu_bg: menu, notification_bg: notification, status_bg, ..t }
 }
 
 pub fn Theme.plain(t: Theme) -> vt.Style {
-    vt.Style { fg: t.fg, bg: t.bg, underline_color: vt.PackedColor.default(), attrs: 0u16, underline: .None }
+    vt.Style { fg: t.fg, bg: t.bg, underline_color: ui.tokens.PackedColor.default(), attrs: 0u16, underline: .None }
 }
 
-pub fn Theme.filled(t: Theme, fg: vt.PackedColor, bg: vt.PackedColor) -> vt.Style {
-    vt.Style { fg, bg, underline_color: vt.PackedColor.default(), attrs: 0u16, underline: .None }
+pub fn Theme.filled(t: Theme, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) -> vt.Style {
+    vt.Style { fg, bg, underline_color: ui.tokens.PackedColor.default(), attrs: 0u16, underline: .None }
 }
 
 pub fn style_attr(s: vt.Style, attr: u16) -> vt.Style {
@@ -457,7 +457,7 @@ pub fn Frame.ensure_cursor(mut f: Frame, x: u64, y: u64) {
     f.cursor_visible = true
 }
 
-priv fn resolve_color(c: vt.PackedColor, fallback: vt.PackedColor) -> vt.PackedColor {
+priv fn resolve_color(c: ui.tokens.PackedColor, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
     if c.is_default() { fallback } else { c }
 }
 
@@ -471,8 +471,8 @@ pub fn resolve_style(s: vt.Style, theme: Theme) -> vt.Style {
     }
 }
 
-priv fn push_color(mut out: std.bytes.Bytes, prefix: str, color: vt.PackedColor) {
-    match color.to_color() {
+priv fn push_color(mut out: std.bytes.Bytes, prefix: str, color: ui.tokens.PackedColor) {
+    match vt.Color.from_packed(color) {
         vt.Color.Default => (),
         vt.Color.Indexed(idx) => {
             out.push_str(prefix)

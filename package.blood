@@ -7,5 +7,6 @@ Package {
     deps: [
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "vt", source: .Blood, caps: [.Env] }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
 }

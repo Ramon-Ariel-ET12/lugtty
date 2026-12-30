@@ -1,7 +1,7 @@
 namespace lugtty.colors_tests
 
 test "pane accents are deterministic, distinct for adjacent panes and overrideable" {
-    let base = lugtty.colors.parse("#5fd7c4") ?? vt.PackedColor.rgb(95u8, 215u8, 196u8)
+    let base = lugtty.colors.parse("#5fd7c4") ?? ui.tokens.PackedColor.rgb(95u8, 215u8, 196u8)
     let empty = Vec.new<str>()
     let a1 = lugtty.colors.pane_accent(base, 1u64, empty)
     let a1b = lugtty.colors.pane_accent(base, 1u64, empty)
