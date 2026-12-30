@@ -1157,6 +1157,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix
 }
 
 fn main_body() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Tty, pty.PtySys } {
+    // First run (and first run after an install): seed the user's config from
+    // the system example if no config exists yet. Existing files are never
+    // overwritten; package upgrades only replace application files.
+    let _ = lugtty.paths.ensure_user_config()
     let args = std.os.args()
     if args.len() == 0 {
         // `lugtty` with no arguments attaches to the first existing session or

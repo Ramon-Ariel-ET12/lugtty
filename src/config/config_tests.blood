@@ -1,5 +1,51 @@
 namespace lugtty.config_tests
 
+test "built-in default config parses and matches runtime defaults" {
+    let src = lugtty.paths.default_config_content()
+    let cfg = lugtty.config.parse(src)?
+    assert cfg.theme == "lug-dark"
+    assert cfg.theme_settings.transparent == true
+    assert cfg.theme_settings.border_style == "rounded"
+    assert cfg.theme_settings.status_background == false
+    assert cfg.leader == "Alt+Space"
+    assert cfg.leader_timeout == 1200
+    assert cfg.mouse == true
+    assert cfg.icons == "nerd"
+    assert cfg.scrollback == 10000
+    assert cfg.clipboard == "osc52"
+    assert cfg.status_position == "bottom"
+    assert cfg.notify_enabled == true
+    assert cfg.notify_history == 20
+    assert cfg.git_enabled == true
+    assert cfg.git_refresh == 5
+}
+
+test "user config seeding creates once and never overwrites" {
+    provide { std.sys.MemFs } {
+        let example = "/etc/lugtty/lugtty.kdl"
+        std.sys.Fs.make_dir_all("/etc/lugtty")?
+        let sys_fd = std.sys.Fs.open(example, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move sys_fd)
+        std.sys.Fs.write_all(sys_fd, "icons \"ascii\"\n")?
+        let path = "/home/tester/.config/lugtty/lugtty.kdl"
+        assert lugtty.paths.ensure_config_file(path, example, lugtty.paths.default_config_content())
+        assert std.sys.Fs.read_text(path)? == "icons \"ascii\"\n"
+        // An existing user file is left byte-for-byte untouched.
+        let custom_fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move custom_fd)
+        std.sys.Fs.write_all(custom_fd, "mouse false\n# user edit\n")?
+        assert !lugtty.paths.ensure_config_file(path, example, lugtty.paths.default_config_content())
+        assert std.sys.Fs.read_text(path)? == "mouse false\n# user edit\n"
+        // Without the system example the built-in fallback seeds a valid file.
+        let path2 = "/home/tester2/.config/lugtty/lugtty.kdl"
+        assert lugtty.paths.ensure_config_file(path2, "/missing/example.kdl", lugtty.paths.default_config_content())
+        let seeded = std.sys.Fs.read_text(path2)?
+        let cfg = lugtty.config.parse(seeded)?
+        assert cfg.leader == "Alt+Space"
+        assert !lugtty.paths.ensure_config_file(path2, "/missing/example.kdl", lugtty.paths.default_config_content())
+    }
+}
+
 test "defaults work with no config" {
     let cfg = lugtty.config.parse("")?
     assert cfg.theme == "lug-dark"

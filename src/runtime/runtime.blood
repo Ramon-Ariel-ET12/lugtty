@@ -6276,6 +6276,7 @@ pub fn runtime_close(move rt: Runtime) needs { pty.PtySys, std.os.Libc, std.sys.
 }
 
 pub fn server_main() -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Unix, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let _ = lugtty.paths.ensure_user_config()
     let cfg = load_config()
     let km = lugtty.keys.KeyMap.new(cfg)
     let icons = lugtty.icons.resolve(cfg.icons)

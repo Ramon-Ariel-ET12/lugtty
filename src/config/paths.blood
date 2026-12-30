@@ -13,6 +13,120 @@ pub fn config_path() -> str needs { std.sys.Env } {
     }
 }
 
+/// System-wide annotated example installed by the Arch package. It is only a
+/// seed for a missing user configuration; an existing user file is never
+/// touched.
+pub fn system_config_path() -> str {
+    "/etc/lugtty/lugtty.kdl"
+}
+
+/// Compact built-in default used when the system example is not installed
+/// (for example when running a source build directly).
+pub fn default_config_content() -> str {
+    let parts = Vec.new<str>()
+    parts.push("// Default lugtty configuration.\n")
+    parts.push("// The annotated system example is at /etc/lugtty/lugtty.kdl.\n")
+    parts.push("// This file is created once on first run and is never overwritten on upgrades.\n")
+    parts.push("\n")
+    parts.push("theme \"lug-dark\" {\n")
+    parts.push("    transparent true\n")
+    parts.push("    border-style \"rounded\"\n")
+    parts.push("    status-background false\n")
+    parts.push("}\n")
+    parts.push("\n")
+    parts.push("leader \"Alt+Space\"\n")
+    parts.push("leader-timeout 1200\n")
+    parts.push("tmux-prefix \"none\"\n")
+    parts.push("mouse true\n")
+    parts.push("icons \"nerd\"\n")
+    parts.push("default-shell \"\"\n")
+    parts.push("scrollback 10000\n")
+    parts.push("clipboard \"osc52\"\n")
+    parts.push("layouts-dir \"~/.config/lugtty/layouts\"\n")
+    parts.push("status position=\"bottom\"\n")
+    parts.push("\n")
+    parts.push("notify {\n")
+    parts.push("    enabled true\n")
+    parts.push("    internal true\n")
+    parts.push("    system false\n")
+    parts.push("    completion true\n")
+    parts.push("    min-duration 5\n")
+    parts.push("    duration 4\n")
+    parts.push("    history 20\n")
+    parts.push("    position \"top-right\"\n")
+    parts.push("}\n")
+    parts.push("\n")
+    parts.push("git {\n")
+    parts.push("    enabled true\n")
+    parts.push("    refresh 5\n")
+    parts.push("}\n")
+    std.text.join(parts, "")
+}
+
+/// Seeds `path` from `system_example` (or `fallback`) only when `path` does
+/// not exist yet. Uses O_EXCL creation so concurrent starts and upgrades can
+/// never replace an existing user configuration.
+pub fn ensure_config_file(path: str, system_example: str, fallback: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false {
+        return false
+    }
+    let parent = std.path.parent(path) ?? ""
+    if parent.len() > 0 {
+        let made = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made {
+            return false
+        }
+    }
+    let mut_seed = fallback.clone()
+    if system_example.len() > 0 && (std.sys.Fs.exists(system_example) ?? false) {
+        let loaded: Option<str> = try {
+            .Some(std.sys.Fs.read_text(system_example)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if loaded is .Some(text) {
+            mut_seed = text
+        }
+    }
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .CreateNew)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let fd = match opened {
+        .Some(v) => v,
+        .None => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let wrote = try {
+        std.sys.Fs.write_all(fd, mut_seed)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        return false
+    }
+    true
+}
+
+/// Creates the user's default configuration on first run when missing. An
+/// existing file (including a symlink) is never modified.
+pub fn ensure_user_config() -> bool needs { std.sys.Env, std.sys.Fs } {
+    ensure_config_file(config_path(), system_config_path(), default_config_content())
+}
+
 /// Expands a `~/`-prefixed path against HOME; other paths pass through.
 pub fn expand_path(path: str) -> str needs { std.sys.Env } {
     if path.starts_with("~/") {

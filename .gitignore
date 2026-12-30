@@ -9,3 +9,6 @@ __pycache__/
 *.o
 *.obj
 /lugtty
+*.pkg.tar.*
+packaging/aur/lugtty-git/src/
+packaging/aur/lugtty-git/pkg/

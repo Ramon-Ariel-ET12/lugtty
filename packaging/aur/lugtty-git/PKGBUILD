@@ -1,0 +1,84 @@
+# Maintainer: Ramon-Ariel-ET12 <128050805+Ramon-Ariel-ET12@users.noreply.github.com>
+#
+# lugtty-git builds the latest main branch of the public repository with the
+# pinned Blood compiler release. Runtime dependencies are minimal: the binary
+# links only against glibc.
+#
+# Configuration policy:
+#   /etc/lugtty/lugtty.kdl       annotated system-wide example (backup file)
+#   ~/.config/lugtty/lugtty.kdl  created by lugtty on first run only if absent
+# Package upgrades never touch ~/.config/lugtty or overwrite a modified /etc
+# example (pacman's backup handling preserves local changes).
+#
+# Local helper: scripts/setup_lugtty_git.sh builds from a snapshot of the
+# working tree by setting LUGTTY_LOCAL_SRC, LUGTTY_LOCAL_SHA256 and
+# LUGTTY_PKGVER. Normal makepkg/AUR builds use the git source below.
+
+_gh="Ramon-Ariel-ET12"
+_repo="${LUGTTY_REPO:-https://github.com/${_gh}/lugtty.git}"
+_bloodver="0.0.20"
+_bloodarchive="blood-${_bloodver}-linux-x86_64.tar.gz"
+_bloodurl="https://github.com/anomalyco/blood/releases/download/v${_bloodver}/${_bloodarchive}"
+_bloodsha="84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7"
+
+pkgname=lugtty-git
+pkgver=0.1.0.r6.g976e0cb
+pkgrel=1
+pkgdesc="Modern terminal multiplexer with tabs, panes, floats and tmux-grade automation (git)"
+arch=('x86_64')
+url="https://github.com/${_gh}/lugtty"
+license=('MIT')
+depends=('glibc')
+makedepends=('git' 'clang' 'lld' 'binutils')
+provides=('lugtty')
+conflicts=('lugtty')
+backup=('etc/lugtty/lugtty.kdl')
+install=lugtty.install
+
+if [[ -n "${LUGTTY_LOCAL_SRC:-}" ]]; then
+  source=("lugtty-local-src.tar.gz" "$_bloodurl")
+  sha256sums=("${LUGTTY_LOCAL_SHA256:?LUGTTY_LOCAL_SHA256 is required for local builds}" "$_bloodsha")
+else
+  source=("lugtty::git+${_repo}" "$_bloodurl")
+  sha256sums=('SKIP' "$_bloodsha")
+fi
+noextract=("$_bloodarchive")
+
+if [[ -z "${LUGTTY_PKGVER:-}" ]]; then
+pkgver() {
+  cd lugtty
+  # The repository currently publishes no tags; fall back to commit count.
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf 'r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+fi
+
+prepare() {
+  mkdir -p "$srcdir/blood-toolchain"
+  tar -xzf "$srcdir/$_bloodarchive" -C "$srcdir/blood-toolchain"
+}
+
+build() {
+  cd "$srcdir/lugtty"
+  export PATH="$srcdir/blood-toolchain:$PATH"
+  blood build
+}
+
+check() {
+  cd "$srcdir/lugtty"
+  export PATH="$srcdir/blood-toolchain:$PATH"
+  blood check
+  BLOOD_NO_VERDICT_CACHE=1 blood test
+}
+
+package() {
+  cd "$srcdir/lugtty"
+  install -Dm755 lugtty "$pkgdir/usr/bin/lugtty"
+  install -Dm644 examples/lugtty.kdl "$pkgdir/etc/lugtty/lugtty.kdl"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/lugtty/README.md"
+  install -Dm644 docs/ux.md "$pkgdir/usr/share/doc/lugtty/ux.md"
+  install -Dm644 examples/layouts/dev.kdl "$pkgdir/usr/share/doc/lugtty/examples/layouts/dev.kdl"
+}

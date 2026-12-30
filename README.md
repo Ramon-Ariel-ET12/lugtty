@@ -67,7 +67,7 @@ lugtty is a from-scratch terminal multiplexer. A small background server owns yo
 
 ## Quickstart
 
-Requirements for building: Blood 0.0.20 (`~/.blood/bin/blood`) and Clang 16+.
+Requirements for building: Blood 0.0.20 (`~/.blood/bin/blood`) and Clang 16+ (plus `lld` or `binutils`).
 
 ```sh
 blood check
@@ -113,6 +113,20 @@ Common pane and tab commands:
 Short aliases: `a` attach-or-create, `at` attach, `n` new, `ls` list, `st` state, `k` kill, `sp` split, `fo` focus, `fl` float, `ti` tile, `zm` zoom, `se` send, `r` run, `cap` capture, `scr` scroll, `sr` search, `t` tab, `cfg` config, `lay` layout, `nt` notifications, `ntf` notify, `sd` shutdown, `v` version, `h` help.
 
 CLI output is human-readable by default. Errors are written to stderr with non-zero exit status; usage errors return exit code 2.
+
+## Arch Linux / CachyOS packaging
+
+A `lugtty-git` package is provided under `packaging/aur/lugtty-git/`:
+
+- `PKGBUILD` builds the current `main` branch with the pinned Blood 0.0.20 toolchain, installs `/usr/bin/lugtty` and the annotated system example `/etc/lugtty/lugtty.kdl` (tracked as a pacman `backup` file).
+- `lugtty.install` prints first-run/upgrade guidance and never writes to user home directories.
+- `scripts/setup_lugtty_git.sh` builds a package from the current working-tree snapshot, installs it with `pacman -U`, and resets any running lugtty server so the new binary is used.
+
+```sh
+./scripts/setup_lugtty_git.sh
+```
+
+The package installs only application files. On first run, `lugtty` creates `${XDG_CONFIG_HOME:-$HOME/.config}/lugtty/lugtty.kdl` from `/etc/lugtty/lugtty.kdl` only if the user config does not exist yet (exclusive create, never overwrite). Package upgrades and server restarts never modify, replace, reset, or delete files in `~/.config/lugtty`; existing layouts and custom configurations are preserved.
 
 ## Interactive controls
 
