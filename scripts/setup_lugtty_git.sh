@@ -139,6 +139,7 @@ reset_servers() {
         cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null || true)
         case " $cmd " in *" __server "*) ;; *) continue ;; esac
         exe=$(readlink -f "$d/exe" 2>/dev/null || true)
+        exe=${exe% (deleted)}
         [ "${exe##*/}" = "lugtty" ] || continue
         pids+=("$pid")
     done

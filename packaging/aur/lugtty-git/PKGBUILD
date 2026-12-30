@@ -22,7 +22,7 @@ _bloodurl="https://github.com/anomalyco/blood/releases/download/v${_bloodver}/${
 _bloodsha="84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7"
 
 pkgname=lugtty-git
-pkgver="${LUGTTY_PKGVER:-0.1.0.r6.g6662b89}"
+pkgver="${LUGTTY_PKGVER:-0.1.0.r7.gc1b6c46}"
 pkgrel=1
 pkgdesc="Modern terminal multiplexer with tabs, panes, floats and tmux-grade automation (git)"
 arch=('x86_64')
