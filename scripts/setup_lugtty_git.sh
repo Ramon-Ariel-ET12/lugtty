@@ -113,6 +113,9 @@ pkgfile=$(find "$build_root" -maxdepth 1 -type f -name 'lugtty-git-*.pkg.tar.*' 
 built_version=$(pacman -Qp "$pkgfile" | awk '{print $2}')
 [ "$built_version" = "$pkgver-1" ] || die "package version mismatch: got '$built_version', expected '$pkgver-1'"
 say "built $(basename "$pkgfile") ($built_version)"
+mkdir -p "$PKGDIR"
+cp -f "$pkgfile" "$PKGDIR/"
+say "package: $PKGDIR/$(basename "$pkgfile")"
 
 # -- install -----------------------------------------------------------------
 say "installing package (sudo required)"
